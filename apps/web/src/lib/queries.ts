@@ -15,6 +15,8 @@ import {
 	type Proposal,
 	type PullRequest,
 	privateId,
+	type Rule,
+	type RuleLog,
 	type SavedView,
 	type Signal,
 	type Source,
@@ -243,6 +245,35 @@ const selectLabels = (state: SyncState) => [...state.labels.values()].sort(compa
 
 export function useLabels(): Label[] {
 	return useQuery(selectLabels, shallowEqual);
+}
+
+const selectRules = (state: SyncState) =>
+	[...state.rules.values()].sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id));
+
+/** Every rule, in the order they were made. */
+export function useRules(): Rule[] {
+	return useQuery(selectRules, shallowEqual);
+}
+
+const selectRulesById = (state: SyncState) => state.rules;
+
+/** Every rule by id, for naming what a rule did. */
+export function useRulesById(): ReadonlyMap<string, Rule> {
+	return useQuery(selectRulesById);
+}
+
+/** A rule's log entries, newest first. */
+export function useRuleLogs(ruleId: string): RuleLog[] {
+	return useQuery(
+		useCallback(
+			(state: SyncState) =>
+				[...state.ruleLogs.values()]
+					.filter((entry) => entry.ruleId === ruleId)
+					.sort((a, b) => b.at - a.at || b.id.localeCompare(a.id)),
+			[ruleId],
+		),
+		shallowEqual,
+	);
 }
 
 const selectTemplates = (state: SyncState) => [...state.templates.values()].sort(compareTemplates);
