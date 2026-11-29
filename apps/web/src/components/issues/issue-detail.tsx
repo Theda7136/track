@@ -2,8 +2,9 @@ import type { ActiveIssue, Team } from "@gateweave/track-protocol";
 import { isClosedCategory } from "@gateweave/track-protocol";
 import { useSyncClient } from "@gateweave/track-sync-client/react";
 import { Link, useCanGoBack, useNavigate, useRouter } from "@tanstack/react-router";
-import { ChevronRight, Gauge, Layers, ListTree, Pencil, Trash } from "lucide-react";
+import { ChevronRight, Copy, Gauge, Layers, ListTree, Pencil, Trash } from "lucide-react";
 import { type ReactNode, useCallback, useEffect, useRef, useState } from "react";
+import { toast } from "sonner";
 import { CycleIcon } from "#/components/cycles/meta";
 import { useReadOnView } from "#/components/inbox/hooks";
 import { SubscribeButton } from "#/components/inbox/subscribe-button";
@@ -91,6 +92,19 @@ export function IssueDetail({ issue, team }: { issue: ActiveIssue; team: Team })
 				params: { workspace: slug, teamKey: team.key },
 			});
 	}
+	async function copyIssueLink() {
+		const url = new URL(
+			`/${encodeURIComponent(slug)}/issue/${encodeURIComponent(key)}`,
+			window.location.origin,
+		).href;
+
+		try {
+			await navigator.clipboard.writeText(url);
+			toast.success("Issue link copied", { description: url });
+		} catch {
+			toast.error("Could not copy the issue link");
+		}
+	}
 
 	useReadOnView(issue.id);
 	useHotkeys({
@@ -121,6 +135,16 @@ export function IssueDetail({ issue, team }: { issue: ActiveIssue; team: Team })
 				<ChevronRight className="size-4 text-muted-foreground" />
 				<span className="font-mono text-xs">{key}</span>
 				<div className="ml-auto" />
+				<Button
+					variant="ghost"
+					size="icon"
+					className="size-8"
+					aria-label="Copy issue link"
+					title="Copy issue link"
+					onClick={copyIssueLink}
+				>
+					<Copy />
+				</Button>
 				<CopyBranchButton issueKey={key} title={issue.title} />
 				<SubscribeButton issueId={issue.id} />
 				{!issue.intake && (
