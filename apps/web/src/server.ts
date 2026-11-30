@@ -16,7 +16,12 @@ import {
 	isIntakeFormRequest,
 	refuseProductionTurnstileTestKeys,
 } from "./server/intake-form";
-import { handleMcpRequest, isMcpRequest } from "./server/mcp";
+import { handleMcpRequest, isMcpRequest, mcpProtectedMetadata } from "./server/mcp";
+import {
+	externalMcpMetadata,
+	handleExternalMcpRequest,
+	isExternalMcpRequest,
+} from "./server/mcp/external";
 import { moveWorkspaces } from "./server/move";
 import { newNonce, withSecurityHeaders } from "./server/security-headers";
 import { handleSyncRequest, isSyncRequest } from "./server/sync";
@@ -47,7 +52,7 @@ function notSetUp() {
 	);
 }
 
-function route(request: Request, nonce: string): Response | Promise<Response> {
+async function route(request: Request, nonce: string): Promise<Response> {
 	if (!isSetUp()) return notSetUp();
 	const url = new URL(request.url);
 	if (url.pathname === "/api/events") return handleEvent(request);
@@ -55,6 +60,11 @@ function route(request: Request, nonce: string): Response | Promise<Response> {
 	// Sync is handled before TanStack Start so WebSocket upgrade responses pass through untouched.
 	if (isSyncRequest(url)) return handleSyncRequest(request);
 	if (isMcpRequest(url)) return handleMcpRequest(request);
+	if (isExternalMcpRequest(url)) return handleExternalMcpRequest(request);
+	const operatorMetadata = mcpProtectedMetadata(request);
+	if (operatorMetadata) return operatorMetadata;
+	const externalMetadata = externalMcpMetadata(request);
+	if (externalMetadata) return externalMetadata;
 	// Uploads stream to R2 as they arrive, without TanStack Start reading the body first.
 	if (isFileRequest(url)) return handleFileRequest(request);
 	// GitHub signs the raw body, so it reaches the workspace unread.

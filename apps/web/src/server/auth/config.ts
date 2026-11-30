@@ -52,6 +52,8 @@ export interface AuthConfig {
 	 * tokens bound to this URL. It must be canonical, so it needs a pinned `baseURL`.
 	 */
 	mcpResource?: string | undefined;
+	/** URL of the read-only external MCP façade, when this deployment enables it. */
+	externalMcpResource?: string | undefined;
 	mcpClientMetadata?: ClientMetadataConfig | undefined;
 	/** Called after any change to who belongs to a workspace, or with which role. */
 	onMembershipChange?: (workspaceId: string, userId: string) => Promise<void>;
@@ -94,6 +96,30 @@ export interface AuthConfig {
 	allowPasswordTry?: ((userId: string) => Promise<boolean>) | undefined;
 	/** Whether this person may be emailed about those tries running out. Never without it. */
 	allowSpentTriesEmail?: ((userId: string) => Promise<boolean>) | undefined;
+}
+
+/** Lets an agent act as the user in Track: read and change what the user can. */
+export const MCP_SCOPE = "track";
+
+/** Lets an outside AI client read a narrow slice of Track, and nothing else. */
+export const EXTERNAL_MCP_SCOPE = "track:external-read";
+
+const EXTERNAL_GRANT_SCOPES = new Set([
+	"openid",
+	"profile",
+	"email",
+	"offline_access",
+	EXTERNAL_MCP_SCOPE,
+]);
+
+/** External read access is never one scope among operator scopes: the consent must mean exactly one thing. */
+function refuseMixedExternalScopes(scopes: readonly string[]) {
+	if (!scopes.includes(EXTERNAL_MCP_SCOPE)) return;
+	if (scopes.some((scope) => !EXTERNAL_GRANT_SCOPES.has(scope))) {
+		throw new APIError("BAD_REQUEST", {
+			message: "External read access cannot be combined with operator access",
+		});
+	}
 }
 
 /**
@@ -498,9 +524,64 @@ export function createAuth(config: AuthConfig) {
 						jwt({ disableSettingJwtHeader: true }),
 						mcp({
 							resource: config.mcpResource,
+							...(config.externalMcpResource && {
+								resources: [
+									{
+										identifier: config.mcpResource,
+										allowedScopes: ["openid", "profile", "email", "offline_access", MCP_SCOPE],
+									},
+									{
+										identifier: config.externalMcpResource,
+										allowedScopes: [
+											"openid",
+											"profile",
+											"email",
+											"offline_access",
+											EXTERNAL_MCP_SCOPE,
+										],
+									},
+								],
+								resourceSeedMode: "merge" as const,
+								// Registration may link a client to both resources. Scope and resource policy still
+								// decide what the person actually lets that client do at each one.
+								clientRegistrationDefaultResources: [config.externalMcpResource],
+							}),
 							loginPage: "/login",
 							consentPage: "/oauth/consent",
-							scopes: ["openid", "profile", "email", "offline_access", MCP_SCOPE],
+							...(config.externalMcpResource && {
+								postLogin: {
+									page: "/oauth/workspace",
+									consentReferenceId: async ({ user, session, scopes }) => {
+										refuseMixedExternalScopes(scopes);
+										if (!scopes.includes(EXTERNAL_MCP_SCOPE)) return undefined;
+										const reference = await externalWorkspaceReference(
+											config.db,
+											user.id,
+											session.activeOrganizationId,
+										);
+										if (!reference) throw new Error("Choose a workspace for external access");
+										return reference;
+									},
+									shouldRedirect: async ({ user, session, scopes, isContinuation }) => {
+										refuseMixedExternalScopes(scopes);
+										if (!scopes.includes(EXTERNAL_MCP_SCOPE)) return false;
+										if (!isContinuation) return true;
+										return !(await externalWorkspaceReference(
+											config.db,
+											user.id,
+											session.activeOrganizationId,
+										));
+									},
+								},
+							}),
+							scopes: [
+								"openid",
+								"profile",
+								"email",
+								"offline_access",
+								MCP_SCOPE,
+								...(config.externalMcpResource ? [EXTERNAL_MCP_SCOPE] : []),
+							],
 							// The resource server checks the exact approval an access token was issued under,
 							// not just whatever approval the same client has now. Refresh tokens are deleted
 							// with a consent, so the consent found while issuing is the one the grant stands on.
@@ -508,13 +589,21 @@ export function createAuth(config: AuthConfig) {
 								{ clientDiscovery: trackClientDiscovery(config.mcpClientMetadata) },
 								{
 									claims: {
-										accessToken: async ({ user, client, scopes }) => {
-											if (!user || !scopes.includes(MCP_SCOPE)) return {};
+										accessToken: async ({ user, client, scopes, resources, referenceId }) => {
+											if (!user) return {};
+											// A token for the external façade must rest on its narrower approval. When
+											// it is multi-audience, this can make `/mcp` refuse it too: that fails closed.
+											const external =
+												config.externalMcpResource !== undefined &&
+												resources?.includes(config.externalMcpResource) === true;
+											const scope = external ? EXTERNAL_MCP_SCOPE : MCP_SCOPE;
+											if (!scopes.includes(scope)) return {};
 											const consentId = await findConsentId(
 												config.db,
 												user.id,
 												client.clientId,
-												MCP_SCOPE,
+												scope,
+												external ? referenceId : undefined,
 											);
 											return consentId ? { consent_id: consentId } : {};
 										},
@@ -525,6 +614,16 @@ export function createAuth(config: AuthConfig) {
 							// consent page names where the grant will go, and consent is never skipped.
 							allowDynamicClientRegistration: true,
 							allowUnauthenticatedClientRegistration: true,
+							clientRegistrationDefaultScopes: [
+								"openid",
+								"profile",
+								"email",
+								"offline_access",
+								MCP_SCOPE,
+							],
+							clientRegistrationAllowedScopes: config.externalMcpResource
+								? [EXTERNAL_MCP_SCOPE]
+								: [],
 							// Some clients leave out application_type; infer it from the redirect URIs.
 							clientRegistrationDefaultApplicationType: "infer",
 						}),
@@ -534,6 +633,21 @@ export function createAuth(config: AuthConfig) {
 			tanstackStartCookies(),
 		],
 	});
+}
+
+/** The active workspace, when the person really belongs to it. OAuth post-login continuity is client-controlled, so this membership check is the proof. */
+async function externalWorkspaceReference(
+	db: Database,
+	userId: string,
+	workspaceId: unknown,
+): Promise<string | undefined> {
+	if (typeof workspaceId !== "string" || !workspaceId) return undefined;
+	const membership = await db
+		.select({ id: schema.member.id })
+		.from(schema.member)
+		.where(and(eq(schema.member.organizationId, workspaceId), eq(schema.member.userId, userId)))
+		.get();
+	return membership ? workspaceId : undefined;
 }
 
 export type Auth = ReturnType<typeof createAuth>;
@@ -579,9 +693,6 @@ export const DEMO_BLOCKED_PATHS: ReadonlySet<string> = new Set([
 	"/deployment/allow/add",
 	"/deployment/allow/remove",
 ]);
-
-/** Lets an agent act as the user in Track: read and change what the user can. */
-export const MCP_SCOPE = "track";
 
 /** What `/organization/leave` answers with once someone has left. */
 const leftMember = z.object({ organizationId: z.string(), userId: z.string() });

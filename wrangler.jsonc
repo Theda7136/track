@@ -87,6 +87,7 @@
 			"placement": { "region": "gcp:europe-central2" },
 			"vars": {
 				"DURABLE_OBJECT_JURISDICTION": "eu",
+				"EXTERNAL_MCP": "1",
 				"GATEWEAVE_ENVIRONMENT": "staging",
 				// Cloudflare's published always-pass test sitekey. The matching public test secret is
 				// written after each staging deploy; production must never use either value.
