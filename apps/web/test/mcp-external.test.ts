@@ -7,7 +7,7 @@ import {
 	StreamableHTTPClientTransport,
 	UnauthorizedError,
 } from "@modelcontextprotocol/client";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { startTrack } from "./track-worker";
 
 // The external MCP façade end to end: discovery, OAuth consent, curated read tools,
@@ -224,16 +224,21 @@ function accessTokenPayload(token: string): { consent_id?: string; scope?: strin
 	return JSON.parse(atob(padded)) as { consent_id?: string; scope?: string };
 }
 
-async function refreshExternal(clientId: string, refreshToken: string) {
+async function refreshExternal(
+	clientId: string,
+	refreshToken: string,
+	resource: string | null = `${origin}/mcp/external`,
+) {
+	const body = new URLSearchParams({
+		grant_type: "refresh_token",
+		client_id: clientId,
+		refresh_token: refreshToken,
+	});
+	if (resource !== null) body.set("resource", resource);
 	return track.fetch(`${origin}/api/auth/oauth2/token`, {
 		method: "POST",
 		headers: { "content-type": "application/x-www-form-urlencoded", origin },
-		body: new URLSearchParams({
-			grant_type: "refresh_token",
-			client_id: clientId,
-			refresh_token: refreshToken,
-			resource: `${origin}/mcp/external`,
-		}),
+		body,
 	});
 }
 
@@ -449,6 +454,7 @@ describe("the read-only external MCP façade", () => {
 		await expect(client.connect(transport)).rejects.toBeInstanceOf(UnauthorizedError);
 		if (!provider.client || !provider.authorizationUrl)
 			throw new Error("registration did not happen");
+		const registeredClientId = provider.client.client_id;
 
 		for (const resource of [`${origin}/mcp`, `${origin}/mcp/external`]) {
 			const mixed = new URL(`${origin}/api/auth/oauth2/authorize`);
@@ -550,6 +556,95 @@ describe("the read-only external MCP façade", () => {
 			"track",
 		]);
 
+		const consentCount = async () =>
+			(
+				await track.db
+					.prepare("SELECT count(*) AS n FROM oauth_consent WHERE client_id = ? AND user_id = ?")
+					.bind(registeredClientId, owner.id)
+					.first<{ n: number }>()
+			)?.n;
+		expect(await consentCount()).toBe(0);
+		const externalOnly = "openid offline_access track:external-read";
+		const authorize = async (method: "GET" | "POST", resource?: string) => {
+			const parameters = new URLSearchParams({
+				response_type: "code",
+				client_id: registeredClientId,
+				redirect_uri: redirectUrl,
+				scope: externalOnly,
+				code_challenge: "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
+				code_challenge_method: "S256",
+				state: `external-${method.toLowerCase()}-${resource ? "other" : "missing"}-resource`,
+			});
+			if (resource) parameters.set("resource", resource);
+			if (method === "GET") {
+				const request = new URL(`${origin}/api/auth/oauth2/authorize`);
+				request.search = parameters.toString();
+				return track.fetch(request, { headers: { cookie: owner.cookie }, redirect: "manual" });
+			}
+			return track.fetch(`${origin}/api/auth/oauth2/authorize`, {
+				method: "POST",
+				headers: {
+					cookie: owner.cookie,
+					origin,
+					"content-type": "application/x-www-form-urlencoded",
+				},
+				body: parameters,
+				redirect: "manual",
+			});
+		};
+		for (const method of ["GET", "POST"] as const) {
+			for (const resource of [undefined, `${origin}/mcp`] as const) {
+				const response = await authorize(method, resource);
+				expect(response.status).toBe(400);
+				expect(await response.json()).toMatchObject({
+					error: "invalid_target",
+					error_description: "External read access requires the external MCP resource",
+				});
+			}
+		}
+		expect(await consentCount()).toBe(0);
+
+		const narrowClientId = `narrow-${crypto.randomUUID()}`;
+		const now = Date.now();
+		await track.db
+			.prepare(
+				`INSERT INTO oauth_client (
+					id, client_id, redirect_uris, application_type, token_endpoint_auth_method,
+					grant_types, response_types, scopes, created_at, updated_at
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			)
+			.bind(
+				`oauth-client-${crypto.randomUUID()}`,
+				narrowClientId,
+				JSON.stringify([redirectUrl]),
+				"native",
+				"none",
+				JSON.stringify(["authorization_code", "refresh_token"]),
+				JSON.stringify(["code"]),
+				JSON.stringify(["openid", "track"]),
+				now,
+				now,
+			)
+			.run();
+		const narrowRequest = new URL(`${origin}/api/auth/oauth2/authorize`);
+		narrowRequest.search = new URLSearchParams({
+			response_type: "code",
+			client_id: narrowClientId,
+			redirect_uri: redirectUrl,
+			code_challenge: "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
+			code_challenge_method: "S256",
+			state: "narrow-default",
+		}).toString();
+		const narrowDefault = await track.fetch(narrowRequest, {
+			headers: { cookie: owner.cookie },
+			redirect: "manual",
+		});
+		expect(narrowDefault.status).toBe(200);
+		const narrowRedirect = (await narrowDefault.json()) as { url?: string };
+		const narrowConsent = new URL(narrowRedirect.url ?? "", origin);
+		expect(narrowConsent.pathname).toBe("/oauth/consent");
+		expect(narrowConsent.searchParams.get("scope")?.split(" ")).toEqual(["openid", "track"]);
+
 		await client.close();
 	});
 
@@ -586,6 +681,17 @@ describe("the read-only external MCP façade", () => {
 		const payload = accessTokenPayload(renewed.access_token ?? "");
 		expect(payload.consent_id).toBeTruthy();
 		expect(workspaceByConsent.get(payload.consent_id ?? "")).toBe(alpha.id);
+
+		await track.db
+			.prepare("UPDATE oauth_refresh_token SET resources = NULL WHERE token = ?")
+			.bind(createHash("sha256").update(secondRefresh).digest("base64url"))
+			.run();
+		const withoutTarget = await refreshExternal(clientId, secondRefresh, null);
+		expect(withoutTarget.status).toBe(400);
+		expect(await withoutTarget.json()).toMatchObject({
+			error: "invalid_target",
+			error_description: "External read access requires the external MCP resource",
+		});
 
 		const refreshRows = await track.db
 			.prepare(
@@ -772,10 +878,17 @@ describe("the read-only external MCP façade", () => {
 			.bind(removed.id, person.id)
 			.first<{ id: string; role: string; created_at: number }>();
 		expect(membership).toBeTruthy();
+		const removedRefresh = provider.savedTokens?.refresh_token ?? "";
+		const removedClientId = provider.client?.client_id ?? "";
+		expect(removedRefresh).toBeTruthy();
 		await track.db
 			.prepare("DELETE FROM member WHERE organization_id = ? AND user_id = ?")
 			.bind(removed.id, person.id)
 			.run();
+
+		const refreshAfterRemoval = await refreshExternal(removedClientId, removedRefresh);
+		expect(refreshAfterRemoval.status).toBe(400);
+		expect(await refreshAfterRemoval.json()).toMatchObject({ error: "invalid_grant" });
 
 		const auditsBefore = await track.db
 			.prepare(
@@ -823,6 +936,110 @@ describe("the read-only external MCP façade", () => {
 			const call = await client.callTool({
 				name: "search_issues",
 				arguments: { workspace: "removed-space", limit: 1 },
+			});
+			expect(call.isError).not.toBe(true);
+		}
+		await client.close();
+	});
+
+	it("keeps the in-handler membership checks authoritative during one batch", async () => {
+		const owner = await signUp("Rhea Race", "rhea.race@example.com");
+		const raced = await workspace(owner, "Race Space", "race-space");
+		const person = await signUp("Sam Race", "sam.race@example.com");
+		await track.db
+			.prepare(
+				"INSERT INTO member(id, organization_id, user_id, role, created_at) VALUES(?,?,?,?,?)",
+			)
+			.bind(`member-${person.id}`, raced.id, person.id, "member", Date.now())
+			.run();
+		const { client, provider } = await connectExternal(person, raced.id, undefined, "203.0.113.94");
+		const membership = await track.db
+			.prepare("SELECT id, role, created_at FROM member WHERE organization_id = ? AND user_id = ?")
+			.bind(raced.id, person.id)
+			.first<{ id: string; role: string; created_at: number }>();
+		if (!membership) throw new Error("membership row missing");
+
+		// The token check runs once for the batch. The first hidden refusal then removes the
+		// membership before any tool dispatch, which is exactly the race the in-handler checks close.
+		await track.db
+			.prepare(
+				`CREATE TRIGGER race_member_removal
+				AFTER INSERT ON external_mcp_audit
+				WHEN NEW.workspace_slug = 'race-space' AND NEW.tool = 'hidden-tool' AND NEW.outcome = 'refused'
+				BEGIN
+					DELETE FROM member
+					WHERE user_id = NEW.user_id
+						AND organization_id IN (SELECT id FROM organization WHERE slug = NEW.workspace_slug);
+				END`,
+			)
+			.run();
+		try {
+			const batch = await track.fetch(`${origin}/mcp/external`, {
+				method: "POST",
+				headers: {
+					authorization: `Bearer ${provider.savedTokens?.access_token}`,
+					"content-type": "application/json",
+					accept: "application/json, text/event-stream",
+				},
+				body: JSON.stringify([
+					{
+						jsonrpc: "2.0",
+						id: 1,
+						method: "tools/call",
+						params: { name: "race-hidden-first", arguments: { workspace: "race-space" } },
+					},
+					{
+						jsonrpc: "2.0",
+						id: 2,
+						method: "tools/call",
+						params: { name: "race-hidden-second", arguments: { workspace: "race-space" } },
+					},
+					{
+						jsonrpc: "2.0",
+						id: 3,
+						method: "tools/call",
+						params: { name: "search_issues", arguments: { workspace: "race-space", limit: 1 } },
+					},
+				]),
+			});
+			expect(batch.status).toBeLessThan(500);
+			await vi.waitFor(
+				async () => {
+					const rows = await track.db
+						.prepare(
+							"SELECT outcome FROM external_mcp_audit WHERE workspace_slug = 'race-space' AND tool = 'search_issues'",
+						)
+						.all<{ outcome: string }>();
+					expect(rows.results.length).toBeGreaterThan(0);
+				},
+				{ timeout: 5_000 },
+			);
+		} finally {
+			await track.db.prepare("DROP TRIGGER race_member_removal").run();
+		}
+
+		const visibleAudits = await track.db
+			.prepare(
+				"SELECT outcome FROM external_mcp_audit WHERE workspace_slug = 'race-space' AND tool = 'search_issues'",
+			)
+			.all<{ outcome: string }>();
+		expect(visibleAudits.results.map((row: { outcome: string }) => row.outcome)).toEqual([
+			"refused",
+		]);
+
+		await track.db
+			.prepare(
+				"INSERT INTO member(id, organization_id, user_id, role, created_at) VALUES(?,?,?,?,?)",
+			)
+			.bind(membership.id, raced.id, person.id, membership.role, membership.created_at)
+			.run();
+		// Only the first hidden probe may spend the real allowance. If either in-handler
+		// membership check is missing, the second hidden probe or the raced visible call spends
+		// one more, and one of these twenty-nine calls is rate limited instead.
+		for (let n = 0; n < 29; n++) {
+			const call = await client.callTool({
+				name: "search_issues",
+				arguments: { workspace: "race-space", limit: 1 },
 			});
 			expect(call.isError).not.toBe(true);
 		}
