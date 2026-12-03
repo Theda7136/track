@@ -52,7 +52,7 @@ import {
 	type WebhookPatch,
 	workRunTokenHash,
 } from "@gateweave/track-protocol";
-import { eq } from "drizzle-orm";
+import { eq, isNull } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/durable-sqlite";
 import { migrate } from "drizzle-orm/durable-sqlite/migrator";
 import { z } from "zod";
@@ -188,6 +188,8 @@ import {
 } from "./requesters";
 import { previewRule as evaluateRulePreview } from "./rules";
 import {
+	feedbackEventFromRaw,
+	feedbackProjectionHash,
 	nextSignalExpiry,
 	processSourceEvent,
 	pruneExpiredSignals,
@@ -850,7 +852,9 @@ export class WorkspaceDO extends DurableObject {
 		return results;
 	}
 
-	sourcesForAdmin(memberId: string): WebhookResult<(Source & { generation?: string })[]> {
+	sourcesForAdmin(
+		memberId: string,
+	): WebhookResult<(Source & { generation?: string; feedbackGeneration?: string })[]> {
 		const member = activeMember(this.#db, memberId);
 		if (!member || !isAdminRole(member.role)) {
 			return {
@@ -860,13 +864,22 @@ export class WorkspaceDO extends DurableObject {
 			};
 		}
 		this.#write(() => expireConnectSeals(this.#db, Date.now()));
+		const grants = this.#db
+			.select()
+			.from(schema.feedbackGrants)
+			.where(isNull(schema.feedbackGrants.revokedAt))
+			.all();
 		return {
 			ok: true,
 			value: this.#db
 				.select()
 				.from(schema.sources)
 				.all()
-				.map((row) => ({ ...toSource(row), generation: restoreGenerationOf(this.#db, row.id) })),
+				.map((row) => ({
+					...toSource(row),
+					generation: restoreGenerationOf(this.#db, row.id),
+					feedbackGeneration: grants.find((grant) => grant.sourceId === row.id)?.generation,
+				})),
 		};
 	}
 
@@ -931,7 +944,7 @@ export class WorkspaceDO extends DurableObject {
 		memberId: string,
 		command: SourceAdminAction,
 	):
-		| WebhookResult<Source & { keyId?: string; generation?: string }>
+		| WebhookResult<Source & { keyId?: string; generation?: string; feedbackGeneration?: string }>
 		| { ok: false; reason: "invalid"; message: string; retryAfter: number } {
 		const member = activeMember(this.#db, memberId);
 		if (!member || !isAdminRole(member.role)) {
@@ -1262,14 +1275,18 @@ export class WorkspaceDO extends DurableObject {
 	 * The events gateway has found this source's key in D1. Check the source's row, and that the key
 	 * was not revoked since, before parsing.
 	 */
-	sourceEvent(
+	async sourceEvent(
 		sourceId: string,
 		keyId: string,
 		raw: string | null,
 		workspaceUrl: string,
-	): SourceEventResult {
+	): Promise<SourceEventResult> {
+		// Web Crypto is asynchronous, so the receipt proof is prepared outside the synchronous
+		// write. Admission parses and validates the same event again inside the transaction.
+		const feedback = feedbackEventFromRaw(raw);
+		const projectionHash = feedback ? await feedbackProjectionHash(feedback) : undefined;
 		return this.#write(() =>
-			processSourceEvent(this.#db, sourceId, keyId, raw, workspaceUrl, Date.now()),
+			processSourceEvent(this.#db, sourceId, keyId, raw, workspaceUrl, Date.now(), projectionHash),
 		).response;
 	}
 
