@@ -1,4 +1,4 @@
-import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
+import { env, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import {
 	DEFAULT_NOTIFICATIONS,
 	INTAKE_EMAIL_ACTOR_ID,
@@ -7,7 +7,9 @@ import {
 	type MutationInput,
 	privateId,
 } from "@gateweave/track-protocol";
-import { describe, expect, it, vi } from "vitest";
+import { eq } from "drizzle-orm";
+import { drizzle } from "drizzle-orm/durable-sqlite";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
 	LINK_HEADER,
 	MEMBER_HEADER,
@@ -17,7 +19,16 @@ import {
 	type WorkspaceDO,
 	type WorkspaceLink,
 } from "../src";
+import * as schema from "../src/db/schema";
+import {
+	prepareReplyKey,
+	readRequesterNotices,
+	replyKeyDigest,
+	writeRequesterNotices,
+} from "../src/requesters";
+import { sealedKeyId } from "../src/webhook-secrets";
 import { freshWorkspace, SESSION, type Workspace } from "./client";
+import { webhookSecretSettings } from "./worker";
 
 // What people hear of a decision on a request (TRK-41): the members who follow it, in their
 // inbox, and whoever filed it through a form or by email, by email.
@@ -386,5 +397,841 @@ describe("replying to a decision", () => {
 		expect(comments.filter((each) => each.issueId === request.id).map((each) => each.body)).toEqual(
 			["One", "Two"],
 		);
+	});
+});
+
+const KEY_A = "YWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWE=";
+const KEY_B = "YmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmI=";
+
+function clearSecretKeys() {
+	delete webhookSecretSettings.SECRETS_KEY;
+	delete webhookSecretSettings.SECRETS_KEY_PREVIOUS;
+}
+
+async function restartWorkspace(workspace: Workspace): Promise<Workspace> {
+	await runInDurableObject(workspace, (_, state) => state.abort("restart")).catch(() => {});
+	const fresh = env.WORKSPACE.get(workspace.id);
+	await fresh.moveDigest();
+	return fresh;
+}
+
+async function storedRequester(workspace: Workspace, issueId: string) {
+	return runInDurableObject(workspace, (_, state) =>
+		drizzle(state.storage, { schema })
+			.select()
+			.from(schema.requesters)
+			.where(eq(schema.requesters.issueId, issueId))
+			.get(),
+	);
+}
+
+async function decidedRequest() {
+	const { workspace, as, file, sent } = await setup();
+	const request = await file("Export to PDF", "sam@customer.test");
+	await as(owner, { name: "issue.accept", args: { id: request.id } });
+	await runAlarm(workspace);
+	const key = sent[0]?.replyKey;
+	if (!key) throw new Error("No decision sent");
+	return { workspace, as, file, request, key, sent };
+}
+
+/** Installs the notice hook again, which a restarted object's new instance does not keep. */
+async function hookNotices(workspace: Workspace, sent: RequesterNotice[]) {
+	await runInDurableObject(workspace, (instance: WorkspaceDO) => {
+		const hook = instance as unknown as {
+			sendRequesterNotice(notice: RequesterNotice): Promise<void>;
+		};
+		vi.spyOn(hook, "sendRequesterNotice").mockImplementation(async (notice) => {
+			sent.push(notice);
+		});
+	});
+}
+
+describe("sealing reply keys", () => {
+	beforeEach(clearSecretKeys);
+	afterEach(clearSecretKeys);
+
+	it("stores the reply key sealed while the email carries the plaintext", async () => {
+		webhookSecretSettings.SECRETS_KEY = KEY_A;
+		const { workspace, request, key } = await decidedRequest();
+		expect(key).toMatch(/^[a-z2-7]{26}$/);
+		const row = await storedRequester(workspace, request.id);
+		expect(row?.replyKey).not.toBe(key);
+		expect(row?.replyKey).toMatch(/^v1\./);
+		expect(row?.replyKeyHash).toBe(await replyKeyDigest(key));
+
+		// The integration path still works end to end: the plaintext key files the reply.
+		expect(await workspace.fileReply({ key, from: "sam@customer.test", body: "Thanks!" })).toBe(
+			true,
+		);
+		expect(await workspace.replyTarget(key)).toMatchObject({ email: "sam@customer.test" });
+	});
+
+	it("opens the row's sealed key for a later notice rather than making another", async () => {
+		webhookSecretSettings.SECRETS_KEY = KEY_A;
+		const { workspace, request, key, sent } = await decidedRequest();
+
+		await runInDurableObject(workspace, (_, state) =>
+			drizzle(state.storage, { schema })
+				.update(schema.requesters)
+				.set({ notice: "declined", reply: "Not now." })
+				.where(eq(schema.requesters.issueId, request.id))
+				.run(),
+		);
+		await runAlarm(workspace);
+		expect(sent[1]?.replyKey).toBe(key);
+		expect(sent[1]?.reply).toBe("Not now.");
+	});
+
+	it("seals a plaintext key and backfills its digest when the workspace object wakes", async () => {
+		const { workspace, request, key } = await decidedRequest();
+		expect((await storedRequester(workspace, request.id))?.replyKey).toBe(key);
+		expect((await storedRequester(workspace, request.id))?.replyKeyHash).toBe(
+			await replyKeyDigest(key),
+		);
+
+		webhookSecretSettings.SECRETS_KEY = KEY_A;
+		const restarted = await restartWorkspace(workspace);
+		const row = await storedRequester(restarted, request.id);
+		expect(row?.replyKey).not.toBe(key);
+		expect(row?.replyKey).toMatch(/^v1\./);
+		expect(row?.replyKeyHash).toBe(await replyKeyDigest(key));
+
+		// A reply to the email sent before sealing still files, from the same address check.
+		expect(await restarted.replyTarget(key)).toMatchObject({ email: "sam@customer.test" });
+		expect(await restarted.fileReply({ key, from: "sam@customer.test", body: "Thanks!" })).toBe(
+			true,
+		);
+	});
+
+	it("opens keys under the previous key and seals them under the current one", async () => {
+		webhookSecretSettings.SECRETS_KEY = KEY_A;
+		const { workspace, request, key } = await decidedRequest();
+		const before = (await storedRequester(workspace, request.id))?.replyKey;
+
+		webhookSecretSettings.SECRETS_KEY = KEY_B;
+		webhookSecretSettings.SECRETS_KEY_PREVIOUS = KEY_A;
+		const resealed = await restartWorkspace(workspace);
+		const after = (await storedRequester(resealed, request.id))?.replyKey;
+		expect(after).toMatch(/^v1\./);
+		expect(after).not.toBe(before);
+		expect(after).not.toBe(key);
+		expect(sealedKeyId(after ?? "")).not.toBe(sealedKeyId(before ?? ""));
+		expect(await resealed.replyTarget(key)).toMatchObject({ email: "sam@customer.test" });
+	});
+
+	it("leaves the notice pending with a fixed error when no key opens the row's key", async () => {
+		webhookSecretSettings.SECRETS_KEY = KEY_A;
+		const { workspace, request, key, sent } = await decidedRequest();
+
+		// Rotating away without the previous key leaves the row unopenable: fail closed.
+		webhookSecretSettings.SECRETS_KEY = KEY_B;
+		const unopened = await restartWorkspace(workspace);
+		await hookNotices(unopened, sent);
+		const errors: string[] = [];
+		vi.spyOn(console, "error").mockImplementation((message: unknown) => {
+			errors.push(String(message));
+		});
+		expect(await unopened.replyTarget(key)).toBeNull();
+		expect(await unopened.fileReply({ key, from: "sam@customer.test", body: "Thanks!" })).toBe(
+			false,
+		);
+
+		// A new decision waits rather than mailing an address nothing could file a reply to: the
+		// sweep leaves the notice pending, with the fixed actionable error, until a deployment
+		// opens the key again.
+		await runInDurableObject(unopened, (_, state) =>
+			drizzle(state.storage, { schema })
+				.update(schema.requesters)
+				.set({ notice: "declined", reply: "Not now." })
+				.where(eq(schema.requesters.issueId, request.id))
+				.run(),
+		);
+		const count = sent.length;
+		await runAlarm(unopened);
+		expect(sent.length).toBe(count);
+		expect(errors.some((line) => line.includes("leaves its notice pending"))).toBe(true);
+		expect((await storedRequester(unopened, request.id))?.notice).toBe("declined");
+		expect((await storedRequester(unopened, request.id))?.replyKey).toMatch(/^v1\./);
+
+		// Rotating back lets the very next sweep mail it, with the key the row holds.
+		webhookSecretSettings.SECRETS_KEY = KEY_A;
+		delete webhookSecretSettings.SECRETS_KEY_PREVIOUS;
+		const opened = await restartWorkspace(unopened);
+		await hookNotices(opened, sent);
+		await runAlarm(opened);
+		expect(sent.length).toBeGreaterThan(count);
+		expect(sent[sent.length - 1]?.replyKey).toBe(key);
+	});
+
+	it("refuses envelope-shaped input at the format gate, and the legitimate key fails closed", async () => {
+		webhookSecretSettings.SECRETS_KEY = KEY_A;
+		const { workspace, request, key } = await decidedRequest();
+
+		// Rows the wake pass has not backfilled yet are where the fallback reads the stored key.
+		await runInDurableObject(workspace, (_, state) => {
+			drizzle(state.storage, { schema })
+				.update(schema.requesters)
+				.set({ replyKeyHash: null })
+				.where(eq(schema.requesters.issueId, request.id))
+				.run();
+			state.storage.delete("replyKeyBackfill");
+		});
+		for (const bad of [undefined, "not base64 at all!!!"]) {
+			clearSecretKeys();
+			if (bad) webhookSecretSettings.SECRETS_KEY = bad;
+			const broken = await restartWorkspace(workspace);
+			vi.spyOn(console, "error").mockImplementation(() => {});
+			await runInDurableObject(broken, (_, state) => {
+				drizzle(state.storage, { schema })
+					.update(schema.requesters)
+					.set({ replyKeyHash: null })
+					.where(eq(schema.requesters.issueId, request.id))
+					.run();
+				state.storage.delete("replyKeyBackfill");
+				state.storage.delete("replyKeyBackfill");
+			});
+			// The legitimate key, with no sealer that opens it: storage fails closed.
+			expect(await broken.replyTarget(key)).toBeNull();
+			// Envelope-shaped input never reaches the verification path at all: the format gate
+			// turns it away before a digest is even computed. Purely synthetic, never stored.
+			const digest = vi.spyOn(crypto.subtle, "digest");
+			for (const synthetic of ["v1.not-a-key.never-stored", "v1..", ".envelope-shaped."]) {
+				expect(await broken.replyTarget(synthetic)).toBeNull();
+			}
+			expect(digest).not.toHaveBeenCalled();
+			vi.restoreAllMocks();
+		}
+	});
+
+	it("finds a known key and refuses a missing one among many requesters", async () => {
+		webhookSecretSettings.SECRETS_KEY = KEY_A;
+		const { workspace, as, file, sent } = await setup();
+		const ids: string[] = [];
+		for (let n = 0; n < 60; n++) {
+			const issue = await file(`Request ${n}`, `customer-${n}@customer.test`);
+			ids.push(issue.id);
+			await as(owner, { name: "issue.accept", args: { id: issue.id } });
+		}
+		await runAlarm(workspace);
+		expect(sent).toHaveLength(60);
+		const known = sent[41]?.replyKey;
+		if (!known) throw new Error("No key");
+		expect(await workspace.replyTarget(known)).toMatchObject({
+			email: "customer-41@customer.test",
+		});
+		const missing = "a".repeat(26);
+		expect(sent.some((notice) => notice.replyKey === missing)).toBe(false);
+		expect(await workspace.replyTarget(missing)).toBeNull();
+		// A sealed row still waiting for its digest misses — repair work, not a scan on the
+		// request — and the next backfill pass repairs it, after which the index answers.
+		await runInDurableObject(workspace, (_, state) => {
+			drizzle(state.storage, { schema })
+				.update(schema.requesters)
+				.set({ replyKeyHash: null })
+				.where(eq(schema.requesters.issueId, ids[41] ?? ""))
+				.run();
+			state.storage.delete("replyKeyBackfill");
+		});
+		expect(await workspace.replyTarget(known)).toBeNull();
+		await runAlarm(workspace);
+		expect(await workspace.replyTarget(known)).toMatchObject({
+			email: "customer-41@customer.test",
+		});
+	});
+
+	it("files one delivery of the same mail once however close together they arrive", async () => {
+		const { workspace, key } = await decidedRequest();
+		// Stretch the asynchronous key resolution, so the second delivery really does pass the
+		// first check before the first one writes — the race the write transaction must close.
+		const digest = crypto.subtle.digest.bind(crypto.subtle);
+		const stretched = vi
+			.spyOn(crypto.subtle, "digest")
+			.mockImplementation(async (algorithm, data) => {
+				await new Promise((resolve) => setTimeout(resolve, 30));
+				return digest(algorithm, data);
+			});
+		const deliveryId =
+			crypto.randomUUID().replaceAll("-", "") + crypto.randomUUID().replaceAll("-", "");
+		let first: boolean;
+		let second: boolean;
+		try {
+			[first, second] = await Promise.all([
+				workspace.fileReply({ key, from: "sam@customer.test", body: "Thanks!", deliveryId }),
+				workspace.fileReply({ key, from: "sam@customer.test", body: "Thanks!", deliveryId }),
+			]);
+		} finally {
+			stretched.mockRestore();
+		}
+		expect(first).toBe(true);
+		expect(second).toBe(true);
+		expect(
+			(await workspace.snapshot(owner)).comments.filter((comment) => comment.body === "Thanks!"),
+		).toHaveLength(1);
+	});
+
+	it("holds a reply filed against a key rotated since it was read", async () => {
+		webhookSecretSettings.SECRETS_KEY = KEY_A;
+		const { workspace, request, key } = await decidedRequest();
+		// The key resolves beside the write transaction, and opening its seal is asynchronous:
+		// the row's key rotates after the resolution reads it and before the write, as a sweep
+		// racing the reply would leave it. The write must hold to what the resolution read.
+		const subtle = crypto.subtle;
+		const realDigest = subtle.digest.bind(subtle);
+		const realDecrypt = subtle.decrypt.bind(subtle);
+		const stretch =
+			<A extends unknown[], R>(fn: (...args: A) => Promise<R>) =>
+			async (...args: A) => {
+				await new Promise((resolve) => setTimeout(resolve, 200));
+				return fn(...args);
+			};
+		const digests = vi.spyOn(subtle, "digest").mockImplementation(stretch(realDigest));
+		const decrypts = vi.spyOn(subtle, "decrypt").mockImplementation(stretch(realDecrypt));
+		try {
+			const filing = workspace.fileReply({ key, from: "sam@customer.test", body: "Thanks!" });
+			await new Promise((resolve) => setTimeout(resolve, 300));
+			await runInDurableObject(workspace, (_, state) =>
+				drizzle(state.storage, { schema })
+					.update(schema.requesters)
+					.set({ replyKey: `rotated-${crypto.randomUUID()}` })
+					.where(eq(schema.requesters.issueId, request.id))
+					.run(),
+			);
+			expect(await filing).toBe(false);
+		} finally {
+			digests.mockRestore();
+			decrypts.mockRestore();
+		}
+		expect((await workspace.snapshot(owner)).comments).toEqual([]);
+	});
+});
+
+describe("the notice sweep's exact claim", () => {
+	beforeEach(clearSecretKeys);
+	afterEach(clearSecretKeys);
+
+	it("leaves a same-label decision changed during preparation for the next sweep", async () => {
+		const { workspace, as, file, sent } = await setup();
+		const request = await file("Export to PDF", "sam@customer.test");
+		await as(owner, {
+			name: "issue.decline",
+			args: { id: request.id, reply: { id: "c-1", body: "Not now." } },
+		});
+		// Read and prepare beside the transaction, as the sweep does.
+		const prepared = await runInDurableObject(workspace, async (_, state) => {
+			const db = drizzle(state.storage, { schema });
+			const rows = readRequesterNotices(db);
+			const keys = new Map<string, Awaited<ReturnType<typeof prepareReplyKey>>>();
+			for (const { requester } of rows) {
+				keys.set(requester.issueId, await prepareReplyKey(requester.replyKey, null));
+			}
+			return { rows, keys };
+		});
+		// The decision changes while the keys are prepared: same label, new reply text.
+		await runInDurableObject(workspace, (_, state) =>
+			drizzle(state.storage, { schema })
+				.update(schema.requesters)
+				.set({ notice: "declined", reply: "Actually, never." })
+				.where(eq(schema.requesters.issueId, request.id))
+				.run(),
+		);
+		const written = await runInDurableObject(workspace, (_, state) => {
+			const db = drizzle(state.storage, { schema });
+			const keys = new Map<string, NonNullable<Awaited<ReturnType<typeof prepareReplyKey>>>>();
+			for (const [issueId, key] of prepared.keys) {
+				if (key) keys.set(issueId, key);
+			}
+			return writeRequesterNotices(db, prepared.rows, keys);
+		});
+		// Nothing claims the stale read: no notice, and the row still waits.
+		expect(written).toEqual([]);
+		const row = await storedRequester(workspace, request.id);
+		expect(row?.notice).toBe("declined");
+		expect(row?.reply).toBe("Actually, never.");
+		// The next sweep mails the decision as it stands, not as it was first read.
+		await runAlarm(workspace);
+		expect(sent).toHaveLength(1);
+		expect(sent[0]?.reply).toBe("Actually, never.");
+	});
+});
+
+describe("the reply key digest migration", () => {
+	it("keeps the rows of a workspace with data when undone and applied again", async () => {
+		const { workspace, request, key } = await decidedRequest();
+		const before = await storedRequester(workspace, request.id);
+		expect(before?.replyKey).toBe(key);
+		await runInDurableObject(workspace, async (_, state) => {
+			const storage = state.storage;
+			storage.sql.exec("DROP INDEX IF EXISTS requesters_reply_key_hash_idx");
+			storage.sql.exec("ALTER TABLE requesters DROP COLUMN reply_key_hash");
+			storage.sql.exec("ALTER TABLE requesters ADD reply_key_hash text");
+			storage.sql.exec("CREATE INDEX requesters_reply_key_hash_idx ON requesters (reply_key_hash)");
+			// A workspace from before the backfill carries no completed-pass marker either.
+			state.storage.delete("replyKeyBackfill");
+		});
+		const after = await storedRequester(workspace, request.id);
+		expect(after?.replyKey).toBe(key);
+		expect(after?.email).toBe("sam@customer.test");
+		expect(after?.replyKeyHash).toBeNull();
+		// The wake pass backfills what the migration cannot compute in SQL.
+		const restarted = await restartWorkspace(workspace);
+		expect((await storedRequester(restarted, request.id))?.replyKeyHash).toBe(
+			await replyKeyDigest(key),
+		);
+		expect(await restarted.replyTarget(key)).toMatchObject({ email: "sam@customer.test" });
+	});
+});
+
+describe("the sweep under each key configuration", () => {
+	beforeEach(clearSecretKeys);
+	afterEach(clearSecretKeys);
+
+	it("holds every notice before any key is written when the configured key is invalid", async () => {
+		// A decision made on an unsealed deployment, then the key is set to garbage: the sweep
+		// must not generate or persist a plaintext key where the operator means sealing.
+		webhookSecretSettings.SECRETS_KEY = KEY_A;
+		const { workspace, as, file, key, sent } = await decidedRequest();
+		void key;
+		const second = await file("Dark mode", "lee@customer.test");
+		await as(owner, { name: "issue.accept", args: { id: second.id } });
+		webhookSecretSettings.SECRETS_KEY = "not base64 at all!!!";
+		const broken = await restartWorkspace(workspace);
+		await hookNotices(broken, sent);
+		const errors: string[] = [];
+		vi.spyOn(console, "error").mockImplementation((message: unknown) => {
+			errors.push(String(message));
+		});
+		const count = sent.length;
+		await runAlarm(broken);
+		expect(sent.length).toBe(count);
+		expect(errors.some((line) => line.includes("configured sealing key is invalid"))).toBe(true);
+		// Nothing persisted: the new row still holds no key at all.
+		expect((await storedRequester(broken, second.id))?.replyKey).toBeNull();
+		expect((await storedRequester(broken, second.id))?.notice).toBe("accepted");
+	});
+
+	it("mails a new notice in plaintext where sealing is never configured", async () => {
+		const { workspace, as, file, sent } = await setup();
+		const request = await file("Export to PDF", "sam@customer.test");
+		await as(owner, { name: "issue.accept", args: { id: request.id } });
+		await runAlarm(workspace);
+		expect(sent).toHaveLength(1);
+		const row = await storedRequester(workspace, request.id);
+		expect(row?.replyKey).toBe(sent[0]?.replyKey);
+		expect(row?.replyKey).toMatch(/^[a-z2-7]{26}$/);
+	});
+
+	it("does not enumerate unbackfilled rows when the index answers", async () => {
+		webhookSecretSettings.SECRETS_KEY = KEY_A;
+		const { workspace, as, file, key, sent } = await decidedRequest();
+		// A second keyed row, its digest never backfilled, stored as a malformed envelope that
+		// nothing may open: enumerating it would touch what the indexed hit makes unnecessary.
+		const other = await file("Dark mode", "lee@customer.test");
+		await as(owner, { name: "issue.accept", args: { id: other.id } });
+		await runAlarm(workspace);
+		expect(sent).toHaveLength(2);
+		await runInDurableObject(workspace, (_, state) =>
+			drizzle(state.storage, { schema })
+				.update(schema.requesters)
+				.set({ replyKey: "v1.malformed.not-an-envelope", replyKeyHash: null })
+				.where(eq(schema.requesters.issueId, other.id))
+				.run(),
+		);
+		// The malformed representation never reaches a reply path at all: the indexed key
+		// resolves, the row is left alone, and a key that is not indexed simply misses.
+		expect(await workspace.replyTarget(key)).toMatchObject({ email: "sam@customer.test" });
+		expect(await workspace.replyTarget("z".repeat(26))).toBeNull();
+	});
+});
+
+describe("the bounded backfill", () => {
+	beforeEach(clearSecretKeys);
+	afterEach(clearSecretKeys);
+
+	it("resumes across batches while every reply keeps resolving", async () => {
+		const { workspace, as, file, sent } = await setup();
+		const keys: string[] = [];
+		for (let n = 0; n < 12; n++) {
+			const issue = await file(`Request ${n}`, `customer-${n}@customer.test`);
+			await as(owner, { name: "issue.accept", args: { id: issue.id } });
+		}
+		await runAlarm(workspace);
+		expect(sent).toHaveLength(12);
+		for (const notice of sent) keys.push(notice.replyKey);
+		// Unwind the backfill, as a workspace from before the migration carries it.
+		await runInDurableObject(workspace, (_, state) => {
+			drizzle(state.storage, { schema })
+				.update(schema.requesters)
+				.set({ replyKeyHash: null })
+				.run();
+			state.storage.delete("replyKeyBackfill");
+		});
+		// One batch of five: the rest wait, and still resolve through the fallback.
+		const first = await runInDurableObject(workspace, async (_, state) => {
+			const db = drizzle(state.storage, { schema });
+			const { maintainReplyKeys } = await import("../src/requesters");
+			return maintainReplyKeys(db, null, (fn) => fn(), 0, 5);
+		});
+		expect(first.more).toBe(true);
+		const backfilled = await runInDurableObject(workspace, (_, state) =>
+			drizzle(state.storage, { schema })
+				.select()
+				.from(schema.requesters)
+				.all()
+				.filter((row) => row.replyKeyHash !== null),
+		);
+		expect(backfilled.length).toBeLessThan(12);
+		expect(backfilled.length).toBeGreaterThan(0);
+		for (const key of keys.slice(0, 4)) {
+			expect(await workspace.replyTarget(key)).not.toBeNull();
+		}
+		// Batches resume until the history drains.
+		let cursor = 0;
+		for (let round = 0; round < 10; round++) {
+			const remaining = await runInDurableObject(workspace, async (_, state) => {
+				const db = drizzle(state.storage, { schema });
+				const { maintainReplyKeys } = await import("../src/requesters");
+				return maintainReplyKeys(db, null, (fn) => fn(), cursor, 5);
+			});
+			cursor = remaining.cursor;
+			if (!remaining.more && remaining.cursor === 0) break;
+			if (round > 8) break;
+		}
+		const drained = await runInDurableObject(workspace, (_, state) =>
+			drizzle(state.storage, { schema })
+				.select()
+				.from(schema.requesters)
+				.all()
+				.filter((row) => row.replyKeyHash !== null),
+		);
+		expect(drained).toHaveLength(12);
+		for (const key of keys) {
+			expect(await workspace.replyTarget(key)).not.toBeNull();
+		}
+	});
+});
+
+it("answers null for the key of a deleted request", async () => {
+	const { workspace, as, file, sent } = await setup();
+	const request = await file("To be deleted", "sam@customer.test");
+	await as(owner, { name: "issue.accept", args: { id: request.id } });
+	await runAlarm(workspace);
+	const key = sent[0]?.replyKey;
+	if (!key) throw new Error("No key");
+	expect(await workspace.replyTarget(key)).not.toBeNull();
+	await as(owner, { name: "issue.delete", args: { id: request.id } });
+	expect(await workspace.replyTarget(key)).toBeNull();
+});
+
+it("persists the page cursor in object storage and consumes it after a restart", async () => {
+	const { workspace } = await setup();
+	// 120 keyed rows with their backfill unwound, as a workspace from before the migration
+	// carries them — more than one batch, so the first page cannot finish the pass.
+	await runInDurableObject(workspace, (_, state) => {
+		const db = drizzle(state.storage, { schema });
+		for (let n = 0; n < 120; n++) {
+			db.insert(schema.requesters)
+				.values({
+					issueId: `paged-${n}`,
+					workspaceId: "ws-1",
+					email: `p${n}@customer.test`,
+					replyKey: `k${n.toString(36).padStart(25, "abcdefghijklmnopqrstuv")}`.slice(0, 26),
+					replyKeyHash: null,
+					createdAt: 1,
+				})
+				.run();
+		}
+	});
+	await runInDurableObject(workspace, async (_, state) => {
+		await state.storage.delete("replyKeyBackfill");
+	});
+	// The restart runs the real constructor: one page of one hundred, the durable cursor
+	// persisted behind it, and the continuation pulled to now rather than hours away.
+	const restarted = await restartWorkspace(workspace);
+	const afterWake = await runInDurableObject(restarted, async (_, state) => ({
+		cursor: (
+			await state.storage.get<{ context?: string; cursor?: number; doneAt?: number | null }>(
+				"replyKeyBackfill",
+			)
+		)?.cursor,
+		alarm: await state.storage.getAlarm(),
+		hashed: drizzle(state.storage, { schema })
+			.select()
+			.from(schema.requesters)
+			.all()
+			.filter((row) => row.replyKeyHash !== null).length,
+	}));
+	expect(afterWake.cursor).toBeGreaterThan(0);
+	expect(afterWake.hashed).toBeGreaterThan(0);
+	expect(afterWake.hashed).toBeLessThan(120);
+	expect(afterWake.alarm).not.toBeNull();
+	expect((afterWake.alarm as number) - Date.now()).toBeLessThan(60_000);
+	// The persisted cursor is what the next alarm consumes: rows behind it, not before it.
+	await runAlarm(restarted);
+	const drained = await runInDurableObject(
+		restarted,
+		(_, state) =>
+			drizzle(state.storage, { schema })
+				.select()
+				.from(schema.requesters)
+				.all()
+				.filter((row) => row.replyKeyHash !== null).length,
+	);
+	expect(drained).toBeGreaterThan(afterWake.hashed);
+});
+
+it("pulls a far-future alarm forward for the continuation", async () => {
+	const { workspace } = await setup();
+	await runInDurableObject(workspace, (_, state) => {
+		const db = drizzle(state.storage, { schema });
+		for (let n = 0; n < 110; n++) {
+			db.insert(schema.requesters)
+				.values({
+					issueId: `alarm-${n}`,
+					workspaceId: "ws-1",
+					email: `a${n}@customer.test`,
+					replyKey: `q${n.toString(36).padStart(25, "abcdefghijklmnopqrstuv")}`.slice(0, 26),
+					replyKeyHash: null,
+					createdAt: 1,
+				})
+				.run();
+		}
+	});
+	await runInDurableObject(workspace, async (_, state) => {
+		await state.storage.delete("replyKeyBackfill");
+	});
+	// A far-future alarm, as something unrelated could have set: the first page's more
+	// pulls it forward rather than leaving the rest of the pass hours behind it.
+	await runInDurableObject(workspace, async (_, state) => {
+		await state.storage.setAlarm(Date.now() + 3_600_000);
+	});
+	const restarted = await restartWorkspace(workspace);
+	const pulled = await runInDurableObject(restarted, (_, state) => state.storage.getAlarm());
+	expect(pulled).not.toBeNull();
+	expect((pulled as number) - Date.now()).toBeLessThan(60_000);
+});
+
+it("does not restart the backfill chain on an ordinary alarm after a completed large pass", async () => {
+	const { workspace } = await setup();
+	// More rows than one batch, so the pass really spans alarms before it completes.
+	await runInDurableObject(workspace, (_, state) => {
+		const db = drizzle(state.storage, { schema });
+		for (let n = 0; n < 120; n++) {
+			db.insert(schema.requesters)
+				.values({
+					issueId: `chain-${n}`,
+					workspaceId: "ws-1",
+					email: `c${n}@customer.test`,
+					replyKey: `k${n.toString(36).padStart(25, "abcdefghijklmnopqrstuv")}`.slice(0, 26),
+					replyKeyHash: null,
+					createdAt: 1,
+				})
+				.run();
+		}
+	});
+	await runInDurableObject(workspace, async (_, state) => {
+		await state.storage.delete("replyKeyBackfill");
+	});
+	const restarted = await restartWorkspace(workspace);
+	// Drain the pass across its immediate continuations until the marker says finished.
+	for (let round = 0; round < 12; round++) {
+		const state = await runInDurableObject(restarted, (_, st) =>
+			st.storage.get<{ context?: string; cursor?: number; doneAt?: number | null }>(
+				"replyKeyBackfill",
+			),
+		);
+		if (state?.doneAt) break;
+		await runAlarm(restarted);
+	}
+	const done = await runInDurableObject(restarted, (_, st) =>
+		st.storage.get<{ context?: string; cursor?: number; doneAt?: number | null }>(
+			"replyKeyBackfill",
+		),
+	);
+	expect(done).toMatchObject({ doneAt: expect.any(Number) });
+	const hashed = await runInDurableObject(
+		restarted,
+		(_, state) =>
+			drizzle(state.storage, { schema })
+				.select()
+				.from(schema.requesters)
+				.all()
+				.filter((row) => row.replyKeyHash !== null).length,
+	);
+	expect(hashed).toBe(120);
+	// Control: without the completed-pass gate this alarm would re-scan and re-digest rows.
+	// The spy proves no crypto starts, and the alarm stays on the slow cadence.
+	const digest = vi.spyOn(crypto.subtle, "digest");
+	const before = Date.now();
+	await runAlarm(restarted);
+	const alarm = await runInDurableObject(restarted, (_, state) => state.storage.getAlarm());
+	expect((alarm as number) - before).toBeGreaterThan(60_000);
+	expect(digest).not.toHaveBeenCalled();
+	vi.restoreAllMocks();
+});
+
+it("restarts a pass from zero when the seal context changes in flight", async () => {
+	const { workspace } = await setup();
+	await runInDurableObject(workspace, (_, state) => {
+		const db = drizzle(state.storage, { schema });
+		for (let n = 0; n < 250; n++) {
+			db.insert(schema.requesters)
+				.values({
+					issueId: `inflight-${n}`,
+					workspaceId: "ws-1",
+					email: `f${n}@customer.test`,
+					replyKey: `m${n.toString(36).padStart(25, "abcdefghijklmnopqrstuv")}`.slice(0, 26),
+					replyKeyHash: null,
+					createdAt: 1,
+				})
+				.run();
+		}
+	});
+	await runInDurableObject(workspace, async (_, state) => {
+		await state.storage.delete("replyKeyBackfill");
+	});
+	// The first page of a plaintext pass runs, then the operator turns sealing on mid-pass:
+	// rows before the cursor were hashed as plaintext, rows behind it untouched.
+	const first = await restartWorkspace(workspace);
+	const midState = await runInDurableObject(first, (_, st) =>
+		st.storage.get<{ context?: string; cursor?: number; doneAt?: number | null }>(
+			"replyKeyBackfill",
+		),
+	);
+	expect(midState).toMatchObject({ context: "plaintext", doneAt: null });
+	expect(midState?.cursor).toBeGreaterThan(0);
+	webhookSecretSettings.SECRETS_KEY = KEY_A;
+	// A configuration change arrives with a new deployment, so the object is reconstructed:
+	// the pass must restart from zero under the new context rather than resume behind the
+	// plaintext cursor.
+	const rotated = await restartWorkspace(first);
+	for (let round = 0; round < 12; round++) {
+		const state = await runInDurableObject(rotated, (_, st) =>
+			st.storage.get<{ context?: string; cursor?: number; doneAt?: number | null }>(
+				"replyKeyBackfill",
+			),
+		);
+		if (state?.doneAt && state.context !== "plaintext") break;
+		await runAlarm(rotated);
+	}
+	const rows = await runInDurableObject(rotated, (_, state) =>
+		drizzle(state.storage, { schema }).select().from(schema.requesters).all(),
+	);
+	expect(rows.every((row) => row.replyKeyHash !== null)).toBe(true);
+	expect(rows.every((row) => row.replyKey?.startsWith("v1."))).toBe(true);
+	const final = await runInDurableObject(rotated, (_, st) =>
+		st.storage.get<{ context?: string; cursor?: number; doneAt?: number | null }>(
+			"replyKeyBackfill",
+		),
+	);
+	expect(final?.context).not.toBe("plaintext");
+	expect(final?.doneAt).not.toBeNull();
+});
+
+describe("the paged backfill", () => {
+	beforeEach(clearSecretKeys);
+	afterEach(clearSecretKeys);
+
+	it("pages past an unreadable row to the readable ones behind it", async () => {
+		const { workspace, as, file, sent } = await setup();
+		const first = await file("First", "a@customer.test");
+		const second = await file("Second", "b@customer.test");
+		await as(owner, { name: "issue.accept", args: { id: first.id } });
+		await as(owner, { name: "issue.accept", args: { id: second.id } });
+		await runAlarm(workspace);
+		expect(sent).toHaveLength(2);
+		// Unwind both, and corrupt the first into an envelope nothing opens: it must not
+		// consume the batch nor keep the row behind it waiting.
+		await runInDurableObject(workspace, (_, state) => {
+			const db = drizzle(state.storage, { schema });
+			db.update(schema.requesters)
+				.set({ replyKey: "v1.malformed.not-an-envelope", replyKeyHash: null })
+				.where(eq(schema.requesters.issueId, first.id))
+				.run();
+			db.update(schema.requesters)
+				.set({ replyKeyHash: null })
+				.where(eq(schema.requesters.issueId, second.id))
+				.run();
+		});
+		const page = async (cursor: number) =>
+			runInDurableObject(workspace, async (_, state) => {
+				const db = drizzle(state.storage, { schema });
+				const { maintainReplyKeys } = await import("../src/requesters");
+				return maintainReplyKeys(db, null, (fn) => fn(), cursor, 1);
+			});
+		const one = await page(0);
+		expect(one.more).toBe(true);
+		expect(one.cursor).toBeGreaterThan(0);
+		const two = await page(one.cursor);
+		const rows = await runInDurableObject(workspace, (_, state) =>
+			drizzle(state.storage, { schema }).select().from(schema.requesters).all(),
+		);
+		const badRow = rows.find((row) => row.issueId === first.id);
+		const goodRow = rows.find((row) => row.issueId === second.id);
+		expect(badRow?.replyKeyHash).toBeNull();
+		expect(goodRow?.replyKeyHash).not.toBeNull();
+		// A page exactly full at the table end cannot tell the end yet; the next probe can.
+		expect((await page(two.cursor)).more).toBe(false);
+	});
+
+	it("answers a legacy plaintext row by its exact key while it waits for a batch", async () => {
+		const { workspace, as, file, sent } = await setup();
+		const request = await file("Legacy", "sam@customer.test");
+		await as(owner, { name: "issue.accept", args: { id: request.id } });
+		await runAlarm(workspace);
+		const key = sent[0]?.replyKey;
+		if (!key) throw new Error("No key");
+		await runInDurableObject(workspace, (_, state) =>
+			drizzle(state.storage, { schema })
+				.update(schema.requesters)
+				.set({ replyKeyHash: null })
+				.run(),
+		);
+		// No batch has reached it, and still the exact indexed legacy lookup answers.
+		expect(await workspace.replyTarget(key)).toMatchObject({ email: "sam@customer.test" });
+	});
+
+	it("does not write over a key a notice replaced during the read", async () => {
+		const { workspace, as, file, sent } = await setup();
+		const request = await file("Race", "sam@customer.test");
+		await as(owner, { name: "issue.accept", args: { id: request.id } });
+		await runAlarm(workspace);
+		const original = sent[0]?.replyKey;
+		if (!original) throw new Error("No key");
+		// Unwind the row, then run maintenance with the digest stretched: inside the await a
+		// notice replaces the key, and the write must not put the stale one back.
+		await runInDurableObject(workspace, (_, state) =>
+			drizzle(state.storage, { schema })
+				.update(schema.requesters)
+				.set({ replyKeyHash: null })
+				.run(),
+		);
+		const digest = crypto.subtle.digest.bind(crypto.subtle);
+		vi.spyOn(crypto.subtle, "digest").mockImplementation(async (...args) => {
+			const result = await digest(...args);
+			await new Promise((resolve) => setTimeout(resolve, 300));
+			return result;
+		});
+		const maintain = runInDurableObject(workspace, async (_, state) => {
+			const db = drizzle(state.storage, { schema });
+			const { maintainReplyKeys } = await import("../src/requesters");
+			return maintainReplyKeys(db, null, (fn) => fn(), 0, 100);
+		});
+		await new Promise((resolve) => setTimeout(resolve, 100));
+		const replacement = "q".repeat(26);
+		await runInDurableObject(workspace, (_, state) =>
+			drizzle(state.storage, { schema })
+				.update(schema.requesters)
+				.set({ replyKey: replacement, replyKeyHash: null })
+				.where(eq(schema.requesters.issueId, request.id))
+				.run(),
+		);
+		await maintain;
+		// The barrier: the stretched digest really ran inside the maintenance, so the write was
+		// attempted only after the row had changed — and the compare is what skipped it.
+		expect(vi.mocked(crypto.subtle.digest).mock.calls.length).toBeGreaterThan(0);
+		vi.restoreAllMocks();
+		const row = await storedRequester(workspace, request.id);
+		expect(row?.replyKey).toBe(replacement);
 	});
 });

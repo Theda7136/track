@@ -168,10 +168,15 @@ import { nextReminderAt, remindDue } from "./reminders";
 import {
 	fileReply,
 	findReplyRequest,
+	findReplyTarget,
 	hasRequesterNotices,
+	maintainReplyKeys,
+	type PreparedReplyKey,
+	prepareReplyKey,
 	type RequesterNotice,
+	readRequesterNotices,
 	requesterReply,
-	takeRequesterNotices,
+	writeRequesterNotices,
 } from "./requesters";
 import { previewRule as evaluateRulePreview } from "./rules";
 import {
@@ -362,6 +367,7 @@ export class WorkspaceDO extends DurableObject {
 	readonly #env: Cloudflare.Env;
 	#sealer: Promise<WebhookSealer | null> | null = null;
 	#webhookSealerErrorLogged = false;
+	#replyKeyErrorLogged = false;
 	#activeSnapshotCaptures = new Map<
 		symbol,
 		{ memberId: string; capture: ReturnType<typeof readSnapshotResponse> }
@@ -400,21 +406,35 @@ export class WorkspaceDO extends DurableObject {
 			if (this.#move === null) {
 				// An object reached only by an id has no name to scope seals to. Webhook operations
 				// refuse it through #webhookSealer; do not break every other use of the object here.
+				// When the first page of the backfill says more, the continuation is prompt — but
+				// never at the cost of an alarm already due. One clock reading times it all.
+				const now = Date.now();
+				let backfillMore = false;
 				if (ctx.id.name) {
 					try {
 						const sealer = await this.#webhookSealer();
 						const transact = <T>(fn: () => T): T => ctx.storage.transactionSync(fn);
 						await maintainWebhookSecrets(this.#db, sealer, transact);
 						await maintainGitHubSecrets(this.#db, sealer, transact);
+						backfillMore = await this.#replyKeyBackfill(sealer, transact);
 					} catch (error) {
 						if (!(error instanceof SecretsKeyError)) throw error;
 						console.error("webhook secrets: sealing key invalid; webhook operations unavailable", {
 							setting: error.setting,
 						});
+						// The digests need no key, so they backfill even while sealing is unavailable.
+						backfillMore = await this.#replyKeyBackfill(null, (fn) =>
+							ctx.storage.transactionSync(fn),
+						);
 					}
 				}
-				if ((await ctx.storage.getAlarm()) === null) {
-					await ctx.storage.setAlarm(Date.now() + COMPACTION_INTERVAL_MS);
+				const alarmAt = await ctx.storage.getAlarm();
+				if (backfillMore) {
+					// The first page says more: continue promptly — but never delay an alarm
+					// already due, and never leave the rest behind a far-future one.
+					if (alarmAt === null || alarmAt > now) await ctx.storage.setAlarm(now);
+				} else if (alarmAt === null) {
+					await ctx.storage.setAlarm(now + COMPACTION_INTERVAL_MS);
 				}
 			}
 		});
@@ -1348,9 +1368,11 @@ export class WorkspaceDO extends DurableObject {
 	 * email gateway asks with the key alone before it reads the message, so mail to a made-up
 	 * address costs no parsing, and compares the sender once it has. Writes nothing.
 	 */
-	replyTarget(key: string): { email: string } | null {
+	async replyTarget(key: string): Promise<{ email: string } | null> {
 		const parsed = z.string().max(64).safeParse(key);
-		const request = parsed.success ? findReplyRequest(this.#db, parsed.data) : null;
+		const request = parsed.success
+			? await findReplyRequest(this.#db, parsed.data, await this.#sealerOrNull())
+			: null;
 		return request && { email: request.email };
 	}
 
@@ -1359,19 +1381,35 @@ export class WorkspaceDO extends DurableObject {
 	 * key no request has, another sender, a deleted request, or a reply that is invalid. A mail
 	 * filed already is taken again and files nothing.
 	 */
-	fileReply(input: unknown): boolean {
+	async fileReply(input: unknown): Promise<boolean> {
 		const parsed = requesterReply.safeParse(input);
 		if (!parsed.success) return false;
 		const reply = parsed.data;
 		const { deliveryId } = reply;
 		if (deliveryId && wasDelivered(this.#db, deliveryId)) return true;
+		// The key resolves beside the transaction, since opening seals is asynchronous. What the
+		// write grants is validated again inside it: the delivery is checked there, and fileReply
+		// holds the write to the same requester, sender and stored key the resolution read, so two
+		// deliveries of one mail cannot both file, and a key rotated or removed since the read
+		// cannot authorize a stale write.
+		const target = await findReplyTarget(
+			this.#db,
+			{ key: reply.key, from: reply.from },
+			await this.#sealerOrNull(),
+		);
+		if (!target) return false;
 		let filed = false;
 		this.#write(() => {
 			const now = Date.now();
-			const outcome = fileReply(this.#db, reply, now);
+			if (deliveryId && wasDelivered(this.#db, deliveryId)) {
+				filed = true;
+				return { version: currentVersion(this.#db), ops: [] };
+			}
+			const outcome = fileReply(this.#db, reply, target, now);
 			filed = outcome !== null;
-			if (outcome && deliveryId) recordDelivery(this.#db, deliveryId, outcome.version, now);
-			return outcome ?? { version: currentVersion(this.#db), ops: [] };
+			if (!outcome) return { version: currentVersion(this.#db), ops: [] };
+			if (deliveryId) recordDelivery(this.#db, deliveryId, outcome.version, now);
+			return outcome;
 		});
 		return filed;
 	}
@@ -1625,7 +1663,43 @@ export class WorkspaceDO extends DurableObject {
 			),
 		);
 		if (hasRequesterNotices(this.#db)) {
-			const notices = this.ctx.storage.transactionSync(() => takeRequesterNotices(this.#db));
+			const rows = this.ctx.storage.transactionSync(() => readRequesterNotices(this.#db));
+			// An invalid configured key is a misconfiguration, not an unsealed deployment: nothing
+			// is generated or persisted while it stands, so no plaintext key is written where the
+			// operator means sealing. A deployment that never configures the key seals nothing and
+			// keeps the legacy plaintext behavior, and a stored key nothing opens waits per row.
+			let keysInvalid = false;
+			let sealer: WebhookSealer | null = null;
+			try {
+				sealer = await this.#webhookSealer();
+			} catch (error) {
+				if (!(error instanceof SecretsKeyError)) throw error;
+				keysInvalid = true;
+			}
+			const keys = new Map<string, PreparedReplyKey>();
+			if (keysInvalid) {
+				if (!this.#replyKeyErrorLogged) {
+					this.#replyKeyErrorLogged = true;
+					console.error(
+						"secrets: the configured sealing key is invalid, so decisions wait unsent. Fix SECRETS_KEY (and SECRETS_KEY_PREVIOUS while rotating) to the deployment's keys",
+					);
+				}
+			}
+			for (const { requester } of rows) {
+				if (keysInvalid) break;
+				const key = await prepareReplyKey(requester.replyKey, sealer);
+				if (key) {
+					keys.set(requester.issueId, key);
+				} else if (!this.#replyKeyErrorLogged) {
+					this.#replyKeyErrorLogged = true;
+					console.error(
+						"secrets: a reply key no key of this deployment opens leaves its notice pending. Set SECRETS_KEY (and SECRETS_KEY_PREVIOUS while rotating) to the deployment's keys",
+					);
+				}
+			}
+			const notices = this.ctx.storage.transactionSync(() =>
+				writeRequesterNotices(this.#db, rows, keys),
+			);
 			await Promise.all(
 				notices.map((notice) =>
 					this.sendRequesterNotice(notice).catch((error) => {
@@ -1634,6 +1708,13 @@ export class WorkspaceDO extends DurableObject {
 				),
 			);
 		}
+		// The key backfill resumes a batch at a time, so a workspace with a long history catches
+		// up without spending its cold start on it. Its rows reply through the fallback meanwhile.
+		const backfillRemaining = this.ctx.id.name
+			? await this.#replyKeyBackfill(await this.#sealerOrNull(), (fn) =>
+					this.ctx.storage.transactionSync(fn),
+				)
+			: false;
 		// Cycles were just moved on, reminders sent, automations run and scheduled issues made, so one
 		// that is still due is a clock disagreement, or more than a batch: look again in a minute.
 		const soon = (at: number | null) =>
@@ -1644,21 +1725,22 @@ export class WorkspaceDO extends DurableObject {
 			webhookDeliveryUnavailable && deliveryAt !== null
 				? Math.max(deliveryAt, Date.now() + 60_000)
 				: (deliveryAt ?? Number.POSITIVE_INFINITY);
-		const next = more
-			? Date.now()
-			: Math.min(
-					nextCaptureExpiry ?? Number.POSITIVE_INFINITY,
-					this.#compactionDue(),
-					nextDelivery,
-					nextDigestAt(this.#db) ?? Number.POSITIVE_INFINITY,
-					nextPushAt(this.#db) ?? Number.POSITIVE_INFINITY,
-					soon(nextSignalExpiry(this.#db)),
-					soon(nextCycleChange(this.#db, Date.now())),
-					soon(nextReminderAt(this.#db, Date.now())),
-					soon(nextAutomationsAt(this.#db)),
-					soon(nextRecurringAt(this.#db)),
-					soon(nextPanelDeadline(this.#db)),
-				);
+		const next =
+			more || backfillRemaining
+				? Date.now()
+				: Math.min(
+						nextCaptureExpiry ?? Number.POSITIVE_INFINITY,
+						this.#compactionDue(),
+						nextDelivery,
+						nextDigestAt(this.#db) ?? Number.POSITIVE_INFINITY,
+						nextPushAt(this.#db) ?? Number.POSITIVE_INFINITY,
+						soon(nextSignalExpiry(this.#db)),
+						soon(nextCycleChange(this.#db, Date.now())),
+						soon(nextReminderAt(this.#db, Date.now())),
+						soon(nextAutomationsAt(this.#db)),
+						soon(nextRecurringAt(this.#db)),
+						soon(nextPanelDeadline(this.#db)),
+					);
 		await this.ctx.storage.setAlarm(next);
 	}
 
@@ -1737,6 +1819,43 @@ export class WorkspaceDO extends DurableObject {
 	async #storedWebhookSecret(secret: string): Promise<string> {
 		const sealer = await this.#webhookSealer();
 		return sealer ? sealer.seal(secret) : secret;
+	}
+
+	/**
+	 * One page of the reply-key backfill against the durable progress state, which survives
+	 * restarts so a pass never re-reads the rows it already paged past. The state is one record
+	 * — the seal context, the cursor and the completion time — because a configuration change
+	 * halfway through a large pass must restart it from zero rather than resume behind the old
+	 * context's cursor and mark early rows done unprocessed. Rotation answers a different
+	 * context; restored storage carries no state; a finished pass stays finished for a day,
+	 * which is when anything unreadable gets its next chance. Answers whether another page may
+	 * remain.
+	 */
+	async #replyKeyBackfill(
+		sealer: WebhookSealer | null,
+		transact: <T>(fn: () => T) => T,
+	): Promise<boolean> {
+		const key = "replyKeyBackfill";
+		const context = sealer?.currentId ?? "plaintext";
+		const state = (await this.ctx.storage.get<{
+			context: string;
+			cursor: number;
+			doneAt: number | null;
+		}>(key)) as { context: string; cursor: number; doneAt: number | null } | undefined;
+		const sameContext = state?.context === context;
+		if (sameContext && state?.doneAt && Date.now() - state.doneAt < 24 * 60 * 60 * 1000) {
+			return false;
+		}
+		const cursor = sameContext ? (state?.cursor ?? 0) : 0;
+		const page = await maintainReplyKeys(this.#db, sealer, transact, cursor);
+		if (!page.more && page.cursor === 0) {
+			await this.ctx.storage.put(key, { context, cursor: 0, doneAt: Date.now() });
+			return false;
+		}
+		if (page.cursor !== cursor || !sameContext) {
+			await this.ctx.storage.put(key, { context, cursor: page.cursor, doneAt: null });
+		}
+		return page.more;
 	}
 
 	/**
