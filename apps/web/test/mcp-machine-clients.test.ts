@@ -130,8 +130,19 @@ describe("ID machine clients on MCP", () => {
 			name: "get_workspace",
 			arguments: { workspace: "acme" },
 		});
+		const prompts = await client.listPrompts();
+		const triage = await client.getPrompt({ name: "triage_inbox" });
 		await client.close();
 
+		expect(prompts.prompts.map((prompt) => prompt.name).sort()).toEqual([
+			"plan_issue",
+			"triage_inbox",
+			"what_changed_this_week",
+		]);
+		expect(triage.messages[0]?.content).toMatchObject({
+			type: "text",
+			text: expect.stringContaining("show the recommendations and stop"),
+		});
 		expect(tools.tools.map((tool) => tool.name).sort()).toEqual([
 			"get_insights",
 			"get_issue",
@@ -148,7 +159,7 @@ describe("ID machine clients on MCP", () => {
 		expect(write.status).toBe(403);
 		expect(await write.text()).toContain("track:read");
 
-		const oversized = await track.fetch(`${origin}/mcp`, {
+		const oversized = await track.fetchLarge(`${origin}/mcp`, {
 			method: "POST",
 			headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
 			body: JSON.stringify({ note: "x".repeat(1024 * 1024) }),

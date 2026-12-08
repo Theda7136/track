@@ -5,6 +5,11 @@
  */
 export const OPTIONAL_SECRETS = [
 	"BETTER_AUTH_URL",
+	"SECRETS_KEY",
+	"SECRETS_KEY_PREVIOUS",
+	"GATEWEAVE_ENVIRONMENT",
+	"MCP_CIMD_CLIENT_IDS",
+	"MCP_CIMD_ADVERTISE",
 	"ID_ISSUER",
 	"GITHUB_CLIENT_ID",
 	"GITHUB_CLIENT_SECRET",
@@ -30,6 +35,9 @@ export const OPTIONAL_SECRETS = [
 	// Local workerd has no jurisdictions: set, every workspace fails to open.
 	"DURABLE_OBJECT_JURISDICTION",
 	"TRACK_DEMO",
+	"EXTERNAL_MCP",
+	"TRACK_FLOWS_PILOT",
+	"TRACK_FLOWS_GROWTH_CLIENT_ID",
 ] as const;
 
 /** What local dev loads from .dev.vars: the required secrets, and the optional ones it sets. */

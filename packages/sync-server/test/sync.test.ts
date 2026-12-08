@@ -90,7 +90,11 @@ function overhead(row: object, columns: Record<string, Column>): number {
 	let text = 0;
 	const widest = Object.entries(row).map(([key, value]) => {
 		const column = columns[key];
-		if (!column) throw new Error(`No column for ${key}`);
+		if (!column) {
+			// A derived flag the row carries beside its stored columns, fixed-width in JSON.
+			if (typeof value === "boolean") return [key, false];
+			throw new Error(`No column for ${key}`);
+		}
 		if (column.dataType === "number") return [key, Number.MAX_SAFE_INTEGER];
 		if (column.dataType === "boolean") return [key, false];
 		text += bytes(value);
@@ -801,6 +805,7 @@ describe("archive", () => {
 		cycleId: null,
 		parentId: null,
 		estimate: 3,
+		outboundExcluded: false,
 		archivedAt: expect.any(Number),
 		...fields,
 	});
@@ -1132,9 +1137,9 @@ describe("archive", () => {
 				args: { id, teamId: TEAM_ID, title: id, status: "done", sortOrder: "a0" },
 			});
 			// Through `mutate` inside the object, rather than 27 MB over the socket.
-			await runInDurableObject(workspace, (instance) => {
+			await runInDurableObject(workspace, async (instance) => {
 				for (let n = 0; n < 15; n++) {
-					const result = instance.mutate(owner, "client-comments", `m-${id}-${n}`, {
+					const result = await instance.mutate(owner, "client-comments", `m-${id}-${n}`, {
 						name: "comment.create",
 						args: { id: `${id}-comment-${n}`, issueId: id, body: "€".repeat(100_000) },
 					});
@@ -1312,7 +1317,7 @@ describe("archive", () => {
 		// Each body is stored as 300 KB, three bytes a surrogate, but reads back as three U+FFFD
 		// each, 600 KB in structured clone: 37 MB in all, past the RPC limit. Mutations refuse lone
 		// surrogates now (TRK-79), so the bodies go straight to storage, as text stored before did.
-		await runInDurableObject(workspace, (instance, state) => {
+		await runInDurableObject(workspace, async (instance, state) => {
 			for (let n = 0; n < 62; n++) {
 				const id = `issue-${n}`;
 				const mutations: MutationInput[] = [
@@ -1327,7 +1332,7 @@ describe("archive", () => {
 					{ name: "issue.archive", args: { id, archived: true } },
 				];
 				for (const [m, mutation] of mutations.entries()) {
-					const result = instance.mutate(owner, "client-surrogates", `m-${n}-${m}`, mutation);
+					const result = await instance.mutate(owner, "client-surrogates", `m-${n}-${m}`, mutation);
 					if (!result.ok) throw new Error(result.message);
 				}
 			}
@@ -1354,7 +1359,7 @@ describe("archive", () => {
 		];
 		// The texts go straight to storage, since mutations refuse the NUL now (TRK-79) but text
 		// stored before may have one.
-		await runInDurableObject(workspace, (instance, state) => {
+		await runInDurableObject(workspace, async (instance, state) => {
 			const db = drizzle(state.storage, { schema });
 			for (const [n, text] of texts.entries()) {
 				const id = `issue-${n}`;
@@ -1372,7 +1377,7 @@ describe("archive", () => {
 					{ name: "issue.archive", args: { id, archived: true } },
 				];
 				for (const [m, mutation] of mutations.entries()) {
-					const result = instance.mutate(owner, "client-estimate", `m-${n}-${m}`, mutation);
+					const result = await instance.mutate(owner, "client-estimate", `m-${n}-${m}`, mutation);
 					if (!result.ok) throw new Error(result.message);
 				}
 				db.run(sql`update issues set title = ${text}, description = ${text} where id = ${id}`);
@@ -1693,8 +1698,13 @@ describe("intake", () => {
 	it("files requests through a team's form while an admin has it on", async () => {
 		const { workspace, admin } = await withTeam();
 		const member = await TestClient.live(workspace, alice);
-		const formOf = async () =>
-			(await snapshotOf(workspace)).teams.find((team) => team.id === TEAM_ID)?.intakeFormKey;
+		const keysOf = async () => {
+			const result = await workspace.teamIntakeKeys(owner, TEAM_ID);
+			if (!result.ok) throw new Error("Keys refused");
+			return result.value;
+		};
+		const teamRow = async () =>
+			(await snapshotOf(workspace)).teams.find((team) => team.id === TEAM_ID);
 		const turn = (client: TestClient, intakeForm: boolean) =>
 			client.mutate({ name: "team.update", args: { id: TEAM_ID, patch: { intakeForm } } });
 		const file = (formKey: string, title: string) =>
@@ -1706,12 +1716,16 @@ describe("intake", () => {
 				sortOrder: "a5",
 			});
 
-		expect(await formOf()).toBeNull();
+		expect((await keysOf()).formKey).toBeNull();
+		expect((await teamRow())?.intakeForm).toBe(false);
 		expect(await turn(member, true)).toMatchObject({ type: "reject", reason: "forbidden" });
 		await turn(admin, true);
-		const key = await formOf();
+		const key = (await keysOf()).formKey;
 		expect(key).toMatch(/^[0-9a-f]{32}$/);
 		if (!key) throw new Error("No form");
+		// Replicas carry the flag alone: the key itself is in no snapshot, however encoded.
+		expect((await teamRow())?.intakeForm).toBe(true);
+		expect(JSON.stringify(await snapshotOf(workspace))).not.toContain(key);
 		expect(await workspace.intakeForm(key)).toEqual({ teamId: TEAM_ID, teamName: "Engineering" });
 		expect(await workspace.intakeForm("0".repeat(32))).toBeNull();
 
@@ -1736,7 +1750,7 @@ describe("intake", () => {
 		await turn(admin, false);
 		expect(await file(key, "Late")).toBe(false);
 		await turn(admin, true);
-		const replaced = await formOf();
+		const replaced = (await keysOf()).formKey;
 		expect(replaced).not.toBe(key);
 		expect(await workspace.intakeForm(key)).toBeNull();
 		expect((await snapshotOf(workspace)).issues.map((issue) => issue.title)).toEqual([
@@ -1754,9 +1768,15 @@ describe("intake", () => {
 			workspace.fileRequest({ via, key, title, description: null, sortOrder: "a5" });
 
 		await turn({ intakeEmail: true, intakeForm: true });
-		const { intakeEmailKey: emailKey, intakeFormKey: formKey } = (await team()) ?? {};
+		const keysResult = await workspace.teamIntakeKeys(owner, TEAM_ID);
+		if (!keysResult.ok) throw new Error("Keys refused");
+		const { emailKey, formKey } = keysResult.value;
 		expect(emailKey).toMatch(/^[a-z2-7]{16}$/);
 		if (!emailKey || !formKey) throw new Error("No channels");
+		// The replica says each way in is on, without holding either key.
+		expect(await team()).toMatchObject({ intakeEmail: true, intakeForm: true });
+		expect(JSON.stringify(await snapshotOf(workspace))).not.toContain(emailKey);
+		expect(JSON.stringify(await snapshotOf(workspace))).not.toContain(formKey);
 
 		expect(await workspace.intakeEmail(emailKey)).toEqual({
 			teamId: TEAM_ID,
@@ -1772,9 +1792,48 @@ describe("intake", () => {
 		]);
 
 		await turn({ intakeEmail: false });
-		expect((await team())?.intakeEmailKey).toBeNull();
-		expect((await team())?.intakeFormKey).toBe(formKey);
+		expect((await team())?.intakeEmail).toBe(false);
+		expect((await team())?.intakeForm).toBe(true);
+		const afterOff = await workspace.teamIntakeKeys(owner, TEAM_ID);
+		if (!afterOff.ok) throw new Error("Keys refused");
+		expect(afterOff.value.emailKey).toBeNull();
+		expect(afterOff.value.formKey).toBe(formKey);
 		expect(await file("email", emailKey, "Late")).toBe(false);
+	});
+
+	it("hands a team's intake keys only to admins, and never through replication", async () => {
+		const { workspace, admin } = await withTeam();
+		const member = await TestClient.live(workspace, alice);
+		await admin.apply({
+			name: "team.update",
+			args: { id: TEAM_ID, patch: { intakeForm: true, intakeEmail: true } },
+		});
+
+		const keys = await workspace.teamIntakeKeys(owner, TEAM_ID);
+		if (!keys.ok) throw new Error("Keys refused");
+		expect(keys.value.formKey).toMatch(/^[0-9a-f]{32}$/);
+		expect(keys.value.emailKey).toMatch(/^[a-z2-7]{16}$/);
+
+		// A member who is not an admin is refused, and so is a stranger the workspace never saw.
+		expect((await workspace.teamIntakeKeys(alice, TEAM_ID)).ok).toBe(false);
+		expect((await workspace.teamIntakeKeys({ ...owner, id: "user-stranger" }, TEAM_ID)).ok).toBe(
+			false,
+		);
+		expect((await workspace.teamIntakeKeys(owner, "team-missing")).ok).toBe(false);
+
+		// The delta a member receives carries the flags alone: the keys are in no op either. The
+		// op scanned is the turn-on write itself, whose row does hold both keys on the server.
+		const put = await member.op(
+			(op) =>
+				op.op === "put" &&
+				op.entity === "team" &&
+				op.id === TEAM_ID &&
+				(op.data as { intakeForm?: boolean }).intakeForm === true,
+		);
+		expect(JSON.stringify(put)).not.toContain(keys.value.formKey ?? "formKey");
+		expect(JSON.stringify(put)).not.toContain(keys.value.emailKey ?? "emailKey");
+		expect(JSON.stringify(put)).not.toContain("intakeFormKey");
+		expect(JSON.stringify(put)).not.toContain("intakeEmailKey");
 	});
 
 	it("tells whoever decides second that someone already did, and keeps their reply out", async () => {
@@ -1935,6 +1994,152 @@ describe("intake", () => {
 			reason: "invalid",
 			message: "Accept or decline the request before archiving it",
 		});
+	});
+});
+
+describe("outbound exclusion", () => {
+	/** The form key of the workspace's first team, with the team's form intake on. */
+	async function formKeyOf(workspace: Workspace, admin: TestClient) {
+		await admin.apply({
+			name: "team.update",
+			args: { id: TEAM_ID, patch: { intakeForm: true } },
+		});
+		const keys = await workspace.teamIntakeKeys(owner, TEAM_ID);
+		if (!keys.ok || !keys.value.formKey) throw new Error("No form key");
+		return keys.value.formKey;
+	}
+
+	it("carries a protected request's exclusion in the snapshot, ordinary issues clear", async () => {
+		const { workspace, admin } = await withTeam();
+		const key = await formKeyOf(workspace, admin);
+		await createIssue(admin, "issue-ordinary");
+		const filed = await workspace.fileRequest({
+			via: "form",
+			key,
+			title: "Respondent words",
+			description: null,
+			sortOrder: "a9",
+			outboundExcluded: true,
+		});
+		expect(filed).toBe(true);
+		const plain = await workspace.fileRequest({
+			via: "form",
+			key,
+			title: "Ordinary request",
+			description: null,
+			sortOrder: "b0",
+		});
+		expect(plain).toBe(true);
+
+		const snapshot = await snapshotOf(workspace);
+		const byTitle = new Map(snapshot.issues.map((issue) => [issue.title, issue]));
+		expect(byTitle.get("Respondent words")).toMatchObject({
+			intake: true,
+			outboundExcluded: true,
+		});
+		expect(byTitle.get("Ordinary request")).toMatchObject({
+			intake: true,
+			outboundExcluded: false,
+		});
+		expect(byTitle.get("Ship sync")).toMatchObject({
+			intake: false,
+			outboundExcluded: false,
+		});
+	});
+
+	it("carries the exclusion in the ops a live or reconnecting client hears", async () => {
+		const { workspace, admin } = await withTeam();
+		const key = await formKeyOf(workspace, admin);
+		const live = await TestClient.live(workspace, alice);
+		const before = (await snapshotOf(workspace)).version;
+		// The reconnecting client parts before the request is filed.
+		const away = await TestClient.connect(workspace, alice);
+
+		await workspace.fileRequest({
+			via: "form",
+			key,
+			title: "Private report",
+			description: null,
+			sortOrder: "a9",
+			outboundExcluded: true,
+		});
+
+		const opOf = (client: TestClient) => {
+			const op = client.ops().find((op) => op.entity === "issue" && op.op === "put");
+			return op?.op === "put" ? op.data : undefined;
+		};
+		await live.op((op) => op.entity === "issue" && op.op === "put");
+		expect(opOf(live)).toMatchObject({ outboundExcluded: true, intake: true });
+
+		const ready = await away.hello(before);
+		expect(ready.type).toBe("ready");
+		expect(opOf(away)).toMatchObject({ outboundExcluded: true, intake: true });
+	});
+
+	it("keeps the exclusion on archived rows, slim in the replica and whole in the archive", async () => {
+		const { workspace, admin } = await withTeam();
+		const key = await formKeyOf(workspace, admin);
+		await workspace.fileRequest({
+			via: "form",
+			key,
+			title: "Protected, later done",
+			description: null,
+			sortOrder: "a9",
+			outboundExcluded: true,
+		});
+		const viewer = await TestClient.live(workspace, alice);
+		const snapshot = await snapshotOf(workspace);
+		const protectedIssue = snapshot.issues.find((issue) => issue.title === "Protected, later done");
+		if (!protectedIssue) throw new Error("Not filed");
+		// Ordinary beside it, so both kinds of row load together.
+		await admin.apply({
+			name: "issue.create",
+			args: {
+				id: "issue-ordinary",
+				teamId: TEAM_ID,
+				title: "Ordinary old",
+				status: "done",
+				sortOrder: "a1",
+			},
+		});
+		const ordinary = { id: "issue-ordinary" };
+		await admin.apply({ name: "issue.archive", args: { id: ordinary.id, archived: true } });
+
+		await admin.apply({ name: "issue.accept", args: { id: protectedIssue.id } });
+		await admin.apply({
+			name: "issue.update",
+			args: { id: protectedIssue.id, baseVersion: 0, patch: { status: "done" } },
+		});
+		expect(
+			await admin.mutate({
+				name: "issue.archive",
+				args: { id: protectedIssue.id, archived: true },
+			}),
+		).toMatchObject({ type: "ack" });
+		await viewer.op(
+			(op) =>
+				op.entity === "issue" &&
+				op.op === "put" &&
+				op.id === protectedIssue.id &&
+				op.data.archivedAt !== null,
+		);
+		const putData = (op: Op | undefined) => (op?.op === "put" ? op.data : undefined);
+		const slimRow = putData(
+			viewer
+				.ops()
+				.find((op) => op.entity === "issue" && op.id === protectedIssue.id && op.op === "put"),
+		);
+		expect(slimRow).toMatchObject({ outboundExcluded: true });
+		const slimOrdinary = putData(
+			viewer.ops().find((op) => op.entity === "issue" && op.id === ordinary.id && op.op === "put"),
+		);
+		expect(slimOrdinary).toMatchObject({ outboundExcluded: false });
+
+		const whole = await workspace.archivedIssues(owner, { teamId: null });
+		if (!whole.ok || whole.value === "too_large") throw new Error("Not the whole archive");
+		const rows = new Map(whole.value.issues.map((issue) => [issue.id, issue]));
+		expect(rows.get(protectedIssue.id)).toMatchObject({ outboundExcluded: true });
+		expect(rows.get(ordinary.id)).toMatchObject({ outboundExcluded: false });
 	});
 });
 
@@ -4399,6 +4604,7 @@ describe("search", () => {
 			db.run(sql`drop table issue_search`);
 			db.run(sql`drop table issue_search_docs`);
 			db.run(sql`drop table webhook_deliveries`);
+			db.run(sql`alter table webhooks drop column secret_start`);
 			db.run(sql`drop table webhooks`);
 			db.run(sql`drop table proposals`);
 			db.run(sql`alter table activities drop column proposed_by`);
@@ -4428,8 +4634,19 @@ describe("search", () => {
 			db.run(sql`drop table work_run_requests`);
 			db.run(sql`drop table signals`);
 			db.run(sql`drop table sources`);
+			db.run(sql`drop table agent_issue_edits`);
 			db.run(sql`drop table rule_logs`);
 			db.run(sql`drop table rules`);
+			db.run(sql`alter table activities drop column undo`);
+			db.run(sql`drop index teams_intake_form_key_hash_idx`);
+			db.run(sql`drop index teams_intake_email_key_hash_idx`);
+			db.run(sql`alter table teams drop column intake_form_key_hash`);
+			db.run(sql`alter table teams drop column intake_email_key_hash`);
+			db.run(sql`drop table feedback_receipts`);
+			db.run(sql`drop table feedback_grants`);
+			db.run(sql`drop table outbound_excluded_issues`);
+			db.run(sql`drop table flows_transitions`);
+			db.run(sql`drop table flows_release_links`);
 			db.run(sql`delete from __drizzle_migrations where created_at >= ${search.when}`);
 			await migrate(db, migrations);
 		});
@@ -4483,8 +4700,22 @@ describe("search", () => {
 			db.run(sql`drop table work_run_requests`);
 			db.run(sql`drop table signals`);
 			db.run(sql`drop table sources`);
+			db.run(sql`drop table agent_issue_edits`);
 			db.run(sql`drop table rule_logs`);
 			db.run(sql`drop table rules`);
+			db.run(sql`alter table activities drop column undo`);
+			db.run(sql`alter table webhooks drop column secret_start`);
+			db.run(sql`drop index requesters_reply_key_hash_idx`);
+			db.run(sql`alter table requesters drop column reply_key_hash`);
+			db.run(sql`drop index teams_intake_form_key_hash_idx`);
+			db.run(sql`drop index teams_intake_email_key_hash_idx`);
+			db.run(sql`alter table teams drop column intake_form_key_hash`);
+			db.run(sql`alter table teams drop column intake_email_key_hash`);
+			db.run(sql`drop table feedback_receipts`);
+			db.run(sql`drop table feedback_grants`);
+			db.run(sql`drop table outbound_excluded_issues`);
+			db.run(sql`drop table flows_transitions`);
+			db.run(sql`drop table flows_release_links`);
 			db.run(sql`delete from __drizzle_migrations where created_at >= ${apart.when}`);
 			await migrate(db, migrations);
 			return db.all<{ issueId: string; inline: number; apart: number }>(sql`

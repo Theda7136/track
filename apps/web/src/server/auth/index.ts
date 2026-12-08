@@ -14,6 +14,7 @@ import {
 	syncUserEverywhere,
 } from "../workspaces";
 import { createAuth } from "./config";
+import { signedExternalWorkspaceName } from "./external-consent";
 import { countedByWhoSentIt } from "./workers-address";
 
 export const db = createDb(env.DB);
@@ -25,6 +26,10 @@ const baseURL = env.BETTER_AUTH_URL || undefined;
  * base URL is pinned rather than inferred from each request.
  */
 export const mcpResource = baseURL ? new URL("/mcp", baseURL).href : undefined;
+
+/** The read-only external façade's canonical URL. Staging-only until the client matrix passes. */
+export const externalMcpResource =
+	baseURL && env.EXTERNAL_MCP === "1" ? new URL("/mcp/external", baseURL).href : undefined;
 
 /** Gateweave ID's issuer. Machine tokens are off while unset. */
 export const idIssuer = env.ID_ISSUER || undefined;
@@ -58,7 +63,21 @@ export function getAuth() {
 	return instance;
 }
 
+/** The workspace named by a signed external authorization query, or null when invalid. */
+export async function externalWorkspaceNameOf(
+	oauthQuery: string,
+	userId: string,
+): Promise<string | null> {
+	if (!externalMcpResource) return null;
+	try {
+		return await signedExternalWorkspaceName(db, env.BETTER_AUTH_SECRET, userId, oauthQuery);
+	} catch {
+		return null;
+	}
+}
+
 function buildAuth() {
+	const metadataTransport = env.MCP_CIMD_TRANSPORT;
 	return createAuth({
 		db,
 		secret: env.BETTER_AUTH_SECRET,
@@ -66,6 +85,15 @@ function buildAuth() {
 		// A deployed Worker answers over HTTPS. Local dev has no certificate.
 		secureCookies: !baseURL && !import.meta.env.DEV,
 		mcpResource,
+		externalMcpResource,
+		mcpClientMetadata: {
+			advertise: env.MCP_CIMD_ADVERTISE === "1",
+			clientIds: env.MCP_CIMD_CLIENT_IDS,
+			fetchResource:
+				typeof metadataTransport?.fetch === "function"
+					? (request) => metadataTransport.fetch(request)
+					: undefined,
+		},
 		github:
 			env.GITHUB_CLIENT_ID && env.GITHUB_CLIENT_SECRET
 				? { clientId: env.GITHUB_CLIENT_ID, clientSecret: env.GITHUB_CLIENT_SECRET }
@@ -113,7 +141,36 @@ function buildAuth() {
  * first of all, before anything in it can step in.
  */
 export async function handleAuthRequest(request: Request): Promise<Response> {
-	return getAuth().handler(await countedByWhoSentIt(request));
+	const checked = await checkedAuthorizeBody(await countedByWhoSentIt(request));
+	return checked instanceof Response ? checked : getAuth().handler(checked);
+}
+
+/**
+ * Better Auth parses a form POST before its hooks run, which collapses repeated keys. Refuse
+ * repeated OAuth audiences at the public boundary, where the one body can still be read exactly.
+ */
+async function checkedAuthorizeBody(request: Request): Promise<Request | Response> {
+	const url = new URL(request.url);
+	const type = request.headers.get("content-type")?.toLowerCase() ?? "";
+	if (
+		request.method !== "POST" ||
+		url.pathname !== "/api/auth/oauth2/authorize" ||
+		!type.includes("application/x-www-form-urlencoded")
+	) {
+		return request;
+	}
+	const body = await request.text();
+	const replay = () => new Request(request, { body });
+	const resources = new URLSearchParams(body).getAll("resource").filter(Boolean);
+	if (resources.length <= 1) return replay();
+	return Response.json(
+		{
+			error: "invalid_target",
+			error_description: "OAuth requests accept exactly one resource",
+			message: "OAuth requests accept exactly one resource",
+		},
+		{ status: 400 },
+	);
 }
 
 const PROVIDER_LOGOUT = "/api/auth/backchannel-logout/";

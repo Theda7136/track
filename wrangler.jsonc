@@ -43,10 +43,7 @@
 	// Files attached to descriptions and comments. The bucket is created on first deploy; without
 	// this binding Track runs with attachments off.
 	"r2_buckets": [{ "binding": "FILES", "bucket_name": "gateweave-track-files" }],
-	// Optional: GITHUB_CLIENT_ID, GITHUB_CLIENT_SECRET, BETTER_AUTH_URL, ID_ISSUER, EMAIL_FROM, PUSH_VAPID_KEY,
-	// TURNSTILE_SITE_KEY, TURNSTILE_SECRET_KEY, INTAKE_EMAIL_DOMAIN, SIGN_UP_REQUEST_URL, which
-	// the sign-in page links to as "Ask for access" while the owner has closed sign-up,
-	// CONNECT_ORIGINS, DURABLE_OBJECT_JURISDICTION (see apps/web/src/server/env.d.ts).
+	// Optional settings: see the Settings table in docs/self-hosting.md.
 	"secrets": { "required": ["BETTER_AUTH_SECRET"] },
 	// The top level is what self-hosters deploy. Gateweave Cloud deploys the environments below:
 	// `cloud` is https://track.gateweave.com, the Worker the top level names, so its workspaces stay
@@ -61,7 +58,7 @@
 		"cloud": {
 			"name": "gateweave-track",
 			"placement": { "region": "gcp:europe-central2" },
-			"vars": { "DURABLE_OBJECT_JURISDICTION": "eu" },
+			"vars": { "DURABLE_OBJECT_JURISDICTION": "eu", "GATEWEAVE_ENVIRONMENT": "cloud" },
 			"d1_databases": [
 				{
 					"binding": "DB",
@@ -84,8 +81,23 @@
 		},
 		"staging": {
 			"name": "gateweave-track-staging",
+			// Deploy Growth's TrackFlowsReview entrypoint before enabling this staging binding.
+			"services": [
+				{
+					"binding": "GROWTH_FLOWS_REVIEW",
+					"service": "gateweave-growth-staging",
+					"entrypoint": "TrackFlowsReview"
+				}
+			],
 			"placement": { "region": "gcp:europe-central2" },
-			"vars": { "DURABLE_OBJECT_JURISDICTION": "eu" },
+			"vars": {
+				"DURABLE_OBJECT_JURISDICTION": "eu",
+				"EXTERNAL_MCP": "1",
+				"GATEWEAVE_ENVIRONMENT": "staging",
+				// Cloudflare's published always-pass test sitekey. The matching public test secret is
+				// written after each staging deploy; production must never use either value.
+				"TURNSTILE_SITE_KEY": "1x00000000000000000000AA"
+			},
 			"d1_databases": [
 				{
 					"binding": "DB",

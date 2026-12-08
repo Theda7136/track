@@ -36,6 +36,72 @@ describe("connecting", () => {
 		expect(alice.getState().members.get("alice")).toMatchObject({ name: "Alice", role: "owner" });
 	});
 
+	it("a fresh client loads every row through streamed gateway snapshots", async () => {
+		const ws = setup();
+		const alice = await ws.live("alice");
+		const team = make.team();
+		await alice.mutate(team);
+		for (let i = 0; i < 5; i++) await alice.mutate(make.issue(team.args.id, `Issue ${i}`));
+		const bob = await ws.live("bob");
+		expect(bob.getState().issues.size).toBe(5);
+		expect(bob.getState().members.get("alice")?.name).toBe("Alice");
+		expect(bob.getState().members.get("bob")?.name).toBe("Bob");
+	});
+
+	it("catches up from a captured gateway snapshot after a write before the socket opens", async () => {
+		const ws = setup();
+		const alice = await ws.live("alice");
+		const team = make.team();
+		await alice.mutate(team);
+		const base = ws.network("bob").transport;
+		let captured: (() => void) | undefined;
+		const capturedReady = new Promise<void>((resolve) => {
+			captured = resolve;
+		});
+		let release: (() => void) | undefined;
+		const delayed = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		const bob = ws.client("bob", {
+			transport: {
+				...base,
+				async snapshot() {
+					const snapshot = await base.snapshot();
+					captured?.();
+					await delayed;
+					return snapshot;
+				},
+			},
+		});
+		await capturedReady;
+		await alice.mutate(make.issue(team.args.id, "After capture"));
+		release?.();
+		await waitForLive(bob);
+		expect(issueBy(bob, "After capture").number).toBe(1);
+	});
+
+	it.each([
+		["truncated", new TypeError("ReadableStream disconnected prematurely")],
+		["busy", new HttpError(503)],
+	])("retries a %s snapshot before bootstrapping", async (_, failure) => {
+		const ws = setup();
+		const base = ws.network("alice").transport;
+		let attempts = 0;
+		const client = ws.client("alice", {
+			transport: {
+				...base,
+				async snapshot() {
+					attempts++;
+					if (attempts === 1) throw failure;
+					return base.snapshot();
+				},
+			},
+		});
+		await waitForLive(client);
+		expect(attempts).toBe(2);
+		expect(client.getState().members.get("alice")?.name).toBe("Alice");
+	});
+
 	it("catches up on changes made while it was away", async () => {
 		const ws = setup();
 		const persistence = new MemoryPersistence();
@@ -56,6 +122,155 @@ describe("connecting", () => {
 });
 
 describe("mutations", () => {
+	it("queues batch undo offline without predicting state or audit and replays it on reconnect", async () => {
+		const ws = setup();
+		const alice = await ws.live("alice");
+		const agent = await ws.live("triage");
+		const team = make.team();
+		await alice.mutate(team);
+		await alice.mutate(make.issue(team.args.id, "Batch issue"));
+		await waitForConvergence(alice, agent);
+		const created = issueBy(agent, "Batch issue");
+		await agent.mutate({
+			name: "issue.update",
+			args: { id: created.id, baseVersion: created.version, patch: { priority: 2, estimate: 5 } },
+		});
+		const network = ws.network("bob");
+		const key = `batch-undo-${ws.id}`;
+		const bob = await ws.live("bob", { network, persistence: openIdbPersistence(key) });
+		const issue = issueBy(bob, "Batch issue");
+		const ids = [...bob.getState().activities.values()]
+			.filter((row) => row.undoUntil)
+			.map((row) => row.id);
+		expect(ids).toHaveLength(2);
+		const before = [...bob.getState().activities.values()];
+		network.offline();
+		await waitFor(() => bob.getStatus().connection === "offline");
+		void bob.mutate({ name: "activity.undoBatch", args: { issueId: issue.id, activityIds: ids } });
+		expect(issueBy(bob, "Batch issue")).toMatchObject({ priority: 2, estimate: 5 });
+		expect([...bob.getState().activities.values()]).toEqual(before);
+		const pending = bob.getPending();
+		await bob.close();
+		const reopened = ws.client("bob", { network, persistence: openIdbPersistence(key) });
+		await waitFor(() => reopened.getStatus().loaded);
+		expect(reopened.getPending()).toEqual(pending);
+		network.online();
+		await waitForLive(reopened);
+		await waitForConvergence(alice, reopened);
+		expect(issueBy(reopened, "Batch issue")).toMatchObject({ priority: 0, estimate: null });
+		expect(
+			[...reopened.getState().activities.values()].find((row) => row.change.type === "undoBatch")
+				?.change,
+		).toMatchObject({ type: "undoBatch", fields: { priority: "restored", estimate: "restored" } });
+	});
+
+	it("replays an offline activity undo before the next edit, using the persisted mutation IDs", async () => {
+		const ws = setup();
+		const alice = await ws.live("alice");
+		const agent = await ws.live("triage");
+		const team = make.team();
+		const title = "An issue to triage";
+		await alice.mutate(team);
+		await alice.mutate(make.issue(team.args.id, title));
+		await waitForConvergence(alice, agent);
+		await agent.mutate(make.update(issueBy(agent, title), { priority: 2 }));
+		await waitForConvergence(alice, agent);
+
+		const network = ws.network("bob");
+		const key = `activity-undo-${ws.id}`;
+		const bob = await ws.live("bob", { network, persistence: openIdbPersistence(key) });
+		const activity = [...bob.getState().activities.values()].find((row) => row.undoUntil);
+		if (!activity) throw new Error("Missing undo target in the snapshot");
+		const issue = issueBy(bob, title);
+		expect(activity.undoVersion).toBe(issue.version);
+		expect(issue.undoFieldVersions?.priority).toBe(activity.undoVersion);
+		network.offline();
+		await waitFor(() => bob.getStatus().connection === "offline");
+		void bob.mutate({
+			name: "activity.undo",
+			args: { issueId: issue.id, activityId: activity.id },
+		});
+		expect(issueBy(bob, title).priority).toBe(2);
+		void bob.mutate(make.update(issue, { priority: 1 }));
+		expect(issueBy(bob, title)).toMatchObject({
+			priority: 1,
+			undoFieldVersions: issue.undoFieldVersions,
+		});
+		const pending = bob.getPending();
+		expect(pending).toHaveLength(2);
+		await bob.close();
+
+		const onReject = vi.fn();
+		const reopened = ws.client("bob", { network, persistence: openIdbPersistence(key), onReject });
+		await waitFor(() => reopened.getStatus().loaded);
+		expect(reopened.getPending()).toEqual(pending);
+		network.online();
+		await waitForLive(reopened);
+		await waitForConvergence(alice, reopened);
+		expect(onReject).not.toHaveBeenCalled();
+		expect(issueBy(alice, title).priority).toBe(1);
+		expect([...alice.getState().activities.values()]).toEqual([
+			activity,
+			expect.objectContaining({
+				actorId: "bob",
+				undoOfActivityId: activity.id,
+				change: { type: "priority", from: 2, to: 0 },
+			}),
+			expect.objectContaining({
+				actorId: "bob",
+				change: { type: "priority", from: 0, to: 1 },
+			}),
+		]);
+	});
+
+	it("catches up to the confirmed field stamp before rejecting a stale offline undo", async () => {
+		const ws = setup();
+		const agent = await ws.live("triage");
+		const alice = await ws.live("alice");
+		const team = make.team();
+		const title = "An issue to triage";
+		await alice.mutate(team);
+		await alice.mutate(make.issue(team.args.id, title));
+		await waitForConvergence(alice, agent);
+		const created = issueBy(agent, title);
+		await agent.mutate({
+			name: "issue.update",
+			args: { id: created.id, baseVersion: created.version, patch: { priority: 2, estimate: 5 } },
+		});
+
+		const network = ws.network("bob");
+		const onReject = vi.fn();
+		const bob = await ws.live("bob", { network, onReject });
+		const issue = issueBy(bob, title);
+		const original = [...bob.getState().activities.values()].find(
+			(row) => row.change.type === "priority",
+		);
+		expect(original?.undoVersion).toBe(issue.version);
+		if (!original) throw new Error("Missing original activity");
+		network.offline();
+		await waitFor(() => bob.getStatus().connection === "offline");
+		const undo = bob.mutate({
+			name: "activity.undo",
+			args: { issueId: issue.id, activityId: original.id },
+		});
+		const rejected = expect(undo).rejects.toMatchObject({ reason: "conflict" });
+		await agent.mutate(make.update(issueBy(agent, title), { priority: 1 }));
+		await agent.mutate(make.update(issueBy(agent, title), { priority: 2 }));
+		network.online();
+		await rejected;
+
+		const current = issueBy(bob, title);
+		expect(onReject).toHaveBeenCalledWith(
+			expect.objectContaining({
+				message: "The priority changed after this edit",
+			}),
+		);
+		expect(bob.getPending()).toEqual([]);
+		expect(current.priority).toBe(2);
+		expect(current.undoFieldVersions?.priority).toBeGreaterThan(issue.version);
+		expect(current.undoFieldVersions?.estimate).toBe(issue.version);
+	});
+
 	it("applies optimistically, then confirms", async () => {
 		const ws = setup();
 		const alice = await ws.live("alice");
@@ -406,6 +621,39 @@ describe("offline", () => {
 		expect(online.snapshots).toBe(0);
 	});
 
+	it("drops a persisted replica that still holds intake keys when the upgrade comes", async () => {
+		const ws = setup();
+		const key = `intake-upgraded-${ws.id}`;
+		const alice = await ws.live("alice");
+		await alice.mutate(make.team());
+		const bob = await ws.live("bob", {
+			persistence: openIdbPersistence(key, { version: 35001 }),
+		});
+		await waitForConvergence(alice, bob);
+		await bob.close();
+
+		// A replica written before the keys left the protocol still holds them, as the old shape did.
+		const previous = await openIdbPersistence(key, { version: 35001 });
+		const stored = await previous.load();
+		const snapshot = stored.snapshot;
+		if (!snapshot) throw new Error("Nothing persisted");
+		const team = snapshot.teams[0] as unknown as Record<string, unknown>;
+		team.intakeFormKey = "f".repeat(32);
+		team.intakeEmailKey = "e".repeat(16);
+		await previous.replace(snapshot);
+		const planted = await previous.load();
+		expect(JSON.stringify(planted.snapshot)).toContain("f".repeat(32));
+		await previous.close();
+
+		// The upgrade discards it wholesale: nothing of the keys survives where a client reads.
+		const upgraded = await openIdbPersistence(key, { version: DB_VERSION });
+		const after = await upgraded.load();
+		expect(after.snapshot).toBeNull();
+		expect(JSON.stringify(after)).not.toContain("f".repeat(32));
+		expect(JSON.stringify(after)).not.toContain("e".repeat(16));
+		await upgraded.close();
+	});
+
 	it("R51: sends a v27 offline edit after upgrading to the sources and signals protocol", async () => {
 		const ws = setup();
 		const key = `upgraded-${ws.id}`;
@@ -636,6 +884,7 @@ describe("archive", () => {
 			cycleId: null,
 			parentId: null,
 			estimate: 2,
+			outboundExcluded: false,
 			archivedAt: expect.any(Number),
 		};
 		for (const client of [alice, bob]) {

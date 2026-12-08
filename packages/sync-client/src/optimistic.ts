@@ -50,8 +50,8 @@ export function applyOptimistic(draft: Draft, pending: PendingMutation, userId: 
 				cycles: null,
 				archiveAfterMonths: null,
 				closeAfterMonths: null,
-				intakeFormKey: null,
-				intakeEmailKey: null,
+				intakeForm: false,
+				intakeEmail: false,
 				intakeFollowers: [],
 				createdAt: now,
 				updatedAt: now,
@@ -128,8 +128,7 @@ export function applyOptimistic(draft: Draft, pending: PendingMutation, userId: 
 			const settings = cycles && { weeks: cycles.weeks, timeZone: cycles.timeZone };
 			// As on the server: whoever opens a way in starts following what comes through it.
 			const opened =
-				(intakeForm === true && team.intakeFormKey === null) ||
-				(intakeEmail === true && team.intakeEmailKey === null);
+				(intakeForm === true && !team.intakeForm) || (intakeEmail === true && !team.intakeEmail);
 			draft.put("team", {
 				...team,
 				...patch,
@@ -138,8 +137,8 @@ export function applyOptimistic(draft: Draft, pending: PendingMutation, userId: 
 						intakeFollowers: [...team.intakeFollowers, userId],
 					}),
 				...(cycles === undefined ? {} : { cycles: settings }),
-				...(intakeForm === false && { intakeFormKey: null }),
-				...(intakeEmail === false && { intakeEmailKey: null }),
+				...(intakeForm !== undefined && { intakeForm }),
+				...(intakeEmail !== undefined && { intakeEmail }),
 				updatedAt: now,
 			});
 			return;
@@ -166,6 +165,7 @@ export function applyOptimistic(draft: Draft, pending: PendingMutation, userId: 
 				updatedAt: now,
 				archivedAt: null,
 				intake: args.intake ?? false,
+				outboundExcluded: false,
 			});
 			return;
 		}
@@ -186,6 +186,10 @@ export function applyOptimistic(draft: Draft, pending: PendingMutation, userId: 
 			draft.put("issue", { ...issue, ...patch, updatedAt: now });
 			return;
 		}
+		case "activity.undo":
+		case "activity.undoBatch":
+			// Only the server can verify the original value and exact field stamp.
+			return;
 		case "issue.archive": {
 			const { id, archived } = mutation.args;
 			const issue = draft.get("issue", id);

@@ -8,8 +8,9 @@ import type {
 	RelationKind,
 	WorkflowStatus,
 } from "@gateweave/track-protocol";
+import { isIssueUndoChange, MAX_BATCH_UNDO_ACTIVITIES } from "@gateweave/track-protocol";
 import { uuidv7 } from "@gateweave/track-sync-client";
-import { useSyncClient } from "@gateweave/track-sync-client/react";
+import { useSyncClient, useSyncStatus } from "@gateweave/track-sync-client/react";
 import {
 	Archive,
 	ArchiveRestore,
@@ -30,11 +31,12 @@ import {
 	Tag,
 	UserRound,
 } from "lucide-react";
-import { type ReactNode, useId, useMemo, useRef, useState } from "react";
+import { type ReactNode, useEffect, useId, useMemo, useRef, useState } from "react";
 import { Markdown } from "#/components/markdown";
 import { MemberAvatar } from "#/components/members/member-avatar";
 import { useMentions } from "#/components/mention-menu";
 import { Button } from "#/components/ui/button";
+import { Checkbox } from "#/components/ui/checkbox";
 import {
 	DropdownMenu,
 	DropdownMenuContent,
@@ -95,7 +97,7 @@ function timeline(issue: Issue, activity: Activity[], comments: Comment[]): Entr
 export function IssueActivity({ issue }: { issue: Issue }) {
 	const activity = useIssueActivity(issue.id);
 	const comments = useIssueComments(issue.id);
-	return <ActivitySection issue={issue} activity={activity} comments={comments} />;
+	return <ActivitySection key={issue.id} issue={issue} activity={activity} comments={comments} />;
 }
 
 /**
@@ -126,15 +128,165 @@ function ActivitySection({
 	readOnly?: boolean;
 }) {
 	const entries = useMemo(() => timeline(issue, activity, comments), [issue, activity, comments]);
+	const role = useMyRole();
+	const canUndo = !readOnly && issue.archivedAt === null && role !== "agent";
+	const reverted = useMemo(
+		() =>
+			new Set(
+				activity.flatMap((entry) =>
+					entry.change.type === "undoBatch"
+						? entry.change.activityIds
+						: entry.undoOfActivityId
+							? [entry.undoOfActivityId]
+							: [],
+				),
+			),
+		[activity],
+	);
+	const client = useSyncClient();
+	useSyncStatus();
+	const [selected, setSelection] = useState<{
+		actorId: string;
+		ids: string[];
+		group?: string;
+	} | null>(null);
+	const [confirmedIds, setConfirmedIds] = useState<string[] | null>(null);
+	const [observedTime, setObservedTime] = useState(0);
+	const queuedIds = new Set<string>();
+	let batchPending = false;
+	for (const { mutation } of client.getPending()) {
+		if (mutation.name === "activity.undo" && mutation.args.issueId === issue.id) {
+			queuedIds.add(mutation.args.activityId);
+		}
+		if (mutation.name === "activity.undoBatch" && mutation.args.issueId === issue.id) {
+			batchPending = true;
+			for (const id of mutation.args.activityIds) queuedIds.add(id);
+		}
+	}
+	const now = Math.max(observedTime, Date.now());
+	const candidates = activity.filter(
+		(row) =>
+			canUndo &&
+			row.undoUntil !== undefined &&
+			row.undoUntil > now &&
+			isIssueUndoChange(row.change) &&
+			!reverted.has(row.id) &&
+			!queuedIds.has(row.id),
+	);
+	const nextDeadline = candidates.reduce(
+		(deadline, row) => Math.min(deadline, row.undoUntil ?? Infinity),
+		Infinity,
+	);
+	useEffect(() => {
+		if (!Number.isFinite(nextDeadline)) return;
+		const delay = () => Math.max(0, Math.min(nextDeadline - Date.now(), 2_147_483_647));
+		function checkDeadline() {
+			const time = Date.now();
+			if (time >= nextDeadline) setObservedTime(time);
+			else timer = setTimeout(checkDeadline, delay());
+		}
+		let timer = setTimeout(checkDeadline, delay());
+		return () => clearTimeout(timer);
+	}, [nextDeadline]);
+	const candidateCounts = new Map<string, number>();
+	const groups = new Map<string, string[]>();
+	for (const { actorId, id, undoGroup } of candidates) {
+		candidateCounts.set(actorId, (candidateCounts.get(actorId) ?? 0) + 1);
+		if (!undoGroup) continue;
+		const ids = groups.get(undoGroup);
+		if (ids) ids.push(id);
+		else groups.set(undoGroup, [id]);
+	}
+	const candidateIds = new Set(
+		candidates.filter((row) => (candidateCounts.get(row.actorId) ?? 0) >= 2).map((row) => row.id),
+	);
+	const groupStarts = new Set(
+		[...groups.values()]
+			.filter((ids) => ids.length >= 2 && ids.length <= MAX_BATCH_UNDO_ACTIVITIES)
+			.map(([first]) => first),
+	);
+	const idsOf = (selection: typeof selected) =>
+		selection?.group
+			? (groups.get(selection.group) ?? [])
+			: (selection?.ids.filter((id) => candidateIds.has(id)) ?? []);
+	const selectedIds = idsOf(selected);
+	const canConfirm = selectedIds.length >= 2 && selectedIds.length <= MAX_BATCH_UNDO_ACTIVITIES;
+	const confirmationMatches =
+		confirmedIds?.length === selectedIds.length &&
+		confirmedIds.every((id, index) => id === selectedIds[index]);
+	useEffect(() => {
+		if (!confirmationMatches) setConfirmedIds(null);
+	}, [confirmationMatches]);
+	const toggle = (entry: Activity) => {
+		setConfirmedIds(null);
+		setSelection((current) => {
+			const ids = current?.actorId === entry.actorId ? idsOf(current) : [];
+			return {
+				actorId: entry.actorId,
+				ids: ids.includes(entry.id) ? ids.filter((id) => id !== entry.id) : [...ids, entry.id],
+			};
+		});
+	};
 
 	return (
 		<section aria-labelledby="activity-heading" className="space-y-4 border-t pt-6">
 			<h2 id="activity-heading" className="text-sm font-medium">
 				Activity
 			</h2>
+			{canUndo && (candidateIds.size >= 2 || selected) && (
+				<div className="flex items-center gap-2 text-xs">
+					<Button
+						size="sm"
+						variant="outline"
+						onClick={() => {
+							setSelection(selected ? null : { actorId: "", ids: [] });
+							setConfirmedIds(null);
+						}}
+					>
+						{selected ? "Cancel selection" : "Select agent edits"}
+					</Button>
+					{selected && (
+						<>
+							<span>
+								{selectedIds.length} selected (2–{MAX_BATCH_UNDO_ACTIVITIES})
+							</span>
+							<Button
+								size="sm"
+								disabled={!canConfirm || batchPending}
+								onClick={() => setConfirmedIds(selectedIds)}
+							>
+								Undo selected
+							</Button>
+						</>
+					)}
+				</div>
+			)}
+			{batchPending && (
+				<p role="status" className="text-muted-foreground text-xs">
+					Batch undo queued
+				</p>
+			)}
+			{canUndo && canConfirm && confirmedIds && confirmationMatches && (
+				<ConfirmDialog
+					title={`Undo ${confirmedIds.length} agent edits?`}
+					confirmLabel="Undo selected"
+					onClose={() => setConfirmedIds(null)}
+					onConfirm={() => {
+						send(client, {
+							name: "activity.undoBatch",
+							args: { issueId: issue.id, activityIds: confirmedIds },
+						});
+						setConfirmedIds(null);
+						setSelection(null);
+					}}
+				>
+					Track will check the original edits and restore any safe field. A field with an incomplete
+					or stale chain may be skipped.
+				</ConfirmDialog>
+			)}
 			<ol className="space-y-3">
 				{entries.map((entry) => (
-					<li key={entry.key}>
+					<li key={entry.key} id={entry.kind === "activity" ? `activity-${entry.key}` : undefined}>
 						{entry.kind === "comment" ? (
 							<CommentItem comment={entry.comment} readOnly={readOnly} />
 						) : (
@@ -144,8 +296,61 @@ function ActivitySection({
 								change={entry.kind === "created" ? null : entry.activity.change}
 								proposedBy={entry.kind === "created" ? null : entry.activity.proposedBy}
 								source={entry.kind === "created" ? null : entry.activity.source}
+								reversal={entry.kind === "activity" && !!entry.activity.undoOfActivityId}
 								at={entry.at}
-							/>
+							>
+								{entry.kind === "activity" && entry.activity.change.type === "undoBatch" && (
+									<div className="flex flex-wrap gap-2 text-xs">
+										{entry.activity.change.activityIds.map((id, index) => (
+											<a key={id} href={`#activity-${id}`} className="underline underline-offset-2">
+												Original edit {index + 1}
+											</a>
+										))}
+									</div>
+								)}
+								{canUndo && entry.kind === "activity" && entry.activity.undoUntil !== undefined && (
+									<>
+										{!selected && groupStarts.has(entry.activity.id) && (
+											<Button
+												size="sm"
+												variant="ghost"
+												onClick={() =>
+													setSelection({
+														actorId: entry.activity.actorId,
+														ids: [],
+														group: entry.activity.undoGroup,
+													})
+												}
+											>
+												Select edits from this run
+											</Button>
+										)}
+										{selected && candidateIds.has(entry.activity.id) && (
+											<span className="flex items-center gap-1 text-xs">
+												<Checkbox
+													aria-label={`Select ${entry.activity.change.type} edit`}
+													checked={selectedIds.includes(entry.activity.id)}
+													disabled={
+														(selectedIds.length >= MAX_BATCH_UNDO_ACTIVITIES &&
+															!selectedIds.includes(entry.activity.id)) ||
+														(selectedIds.length > 0 && selected.actorId !== entry.activity.actorId)
+													}
+													onCheckedChange={() => toggle(entry.activity)}
+												/>
+												Select
+											</span>
+										)}
+										<UndoActivityAction
+											activity={entry.activity}
+											fieldVersions={issue.undoFieldVersions}
+											reverted={reverted.has(entry.key)}
+											pending={queuedIds.has(entry.key)}
+											expired={now >= entry.activity.undoUntil}
+											allowUndo={!selected}
+										/>
+									</>
+								)}
+							</HistoryItem>
 						)}
 					</li>
 				))}
@@ -162,7 +367,9 @@ function HistoryItem({
 	change,
 	proposedBy,
 	source,
+	reversal,
 	at,
+	children,
 }: {
 	/** The issue's team, whose statuses the entry names. */
 	teamId: string;
@@ -172,7 +379,9 @@ function HistoryItem({
 	proposedBy: string | null;
 	/** The pull request or commit on GitHub that made the change. */
 	source: ActivitySource | null;
+	reversal: boolean;
 	at: number;
+	children?: ReactNode;
 }) {
 	const members = useMembersById();
 	const rules = useRulesById();
@@ -195,7 +404,7 @@ function HistoryItem({
 		const issue = id ? issues.get(id) : undefined;
 		return issue ? `${issueKey(teams.get(issue.teamId), issue)} ${issue.title}` : "a deleted issue";
 	};
-	const { icon, text } = describe(change, actorId, {
+	const { icon, text } = describe(change, actorId, reversal, {
 		name,
 		status,
 		labels,
@@ -208,7 +417,12 @@ function HistoryItem({
 		<div className="flex items-start gap-2 px-1 text-xs text-muted-foreground">
 			<span className="flex size-5 shrink-0 items-center justify-center">{icon}</span>
 			<p className="min-w-0 flex-1 leading-5">
-				<span className="font-medium text-foreground">{name(actorId)}</span> {text}
+				<span className="font-medium text-foreground">{name(actorId)}</span>{" "}
+				{reversal && change?.type === "priority"
+					? `reverted the priority to ${PRIORITY_META[change.to].label}`
+					: reversal && change?.type === "estimate"
+						? `reverted the estimate to ${estimateValue(change.to)}`
+						: text}
 				{proposedBy && <>, as {name(proposedBy)} proposed</>}
 				{source && (
 					<>
@@ -229,7 +443,78 @@ function HistoryItem({
 					{formatRelative(at)}
 				</time>
 			</p>
+			{children}
 		</div>
+	);
+}
+
+function estimateValue(value: number | null): string {
+	return value === null ? "No estimate" : estimateLabel(value);
+}
+
+function UndoActivityAction({
+	activity,
+	fieldVersions,
+	reverted,
+	pending,
+	expired,
+	allowUndo,
+}: {
+	activity: Activity;
+	fieldVersions: Issue["undoFieldVersions"];
+	reverted: boolean;
+	pending: boolean;
+	expired: boolean;
+	allowUndo: boolean;
+}) {
+	const { id, issueId, change } = activity;
+	const client = useSyncClient();
+	const [confirming, setConfirming] = useState(false);
+
+	if (!isIssueUndoChange(change)) return null;
+	const field = change.type;
+	if (reverted) return <span className="leading-5">Reverted</span>;
+	if (pending) return <span className="leading-5">Revert queued</span>;
+	if (expired) return <span className="leading-5">Undo expired</span>;
+
+	if (activity.undoVersion === undefined || fieldVersions?.[field] === undefined) {
+		return <span className="leading-5">Undo unavailable</span>;
+	}
+	if (fieldVersions[field] !== activity.undoVersion) {
+		return <span className="leading-5">Undo unavailable. The {field} changed.</span>;
+	}
+	if (!allowUndo) return null;
+	const value =
+		field === "priority"
+			? PRIORITY_META[change.from].label
+			: field === "estimate"
+				? estimateValue(change.from)
+				: `“${change.from}”`;
+	return (
+		<>
+			<Button
+				size="sm"
+				variant="ghost"
+				className="h-5 px-2 text-xs"
+				aria-label={`Undo ${field} change`}
+				onClick={() => setConfirming(true)}
+			>
+				Undo
+			</Button>
+			{confirming && (
+				<ConfirmDialog
+					title={`Revert ${field}?`}
+					confirmLabel="Revert"
+					onClose={() => setConfirming(false)}
+					onConfirm={() => {
+						send(client, { name: "activity.undo", args: { activityId: id, issueId } });
+						setConfirming(false);
+					}}
+				>
+					<span className="wrap-anywhere">{`Restore the ${field} to ${value}.`}</span>
+				</ConfirmDialog>
+			)}
+		</>
 	);
 }
 
@@ -246,6 +531,7 @@ interface Names {
 function describe(
 	change: ActivityChange | null,
 	actorId: string,
+	reversal: boolean,
 	{ name, status, labels, projectName, cycleTitle, issueName }: Names,
 ): { icon: ReactNode; text: ReactNode } {
 	const plain = (Icon: LucideIcon, text: ReactNode) => ({
@@ -255,6 +541,18 @@ function describe(
 	if (!change) return plain(Plus, "created the issue");
 
 	switch (change.type) {
+		case "undoBatch": {
+			const outcomes = {
+				restored: "restored",
+				unchanged: "already at the restored value",
+				expired: "undo expired",
+				stale: "changed or has a gap",
+			} as const;
+			const summary = Object.entries(change.fields)
+				.map(([field, result]) => `${field} ${outcomes[result as keyof typeof outcomes]}`)
+				.join(", ");
+			return plain(IterationCcw, `undid selected agent edits (${summary})`);
+		}
 		case "signal":
 			return plain(Pencil, `marked the signal ${change.to}`);
 		case "status":
@@ -338,7 +636,8 @@ function describe(
 			return plain(
 				Pencil,
 				<>
-					renamed the issue to <Strong title={`Was “${change.from}”`}>“{change.to}”</Strong>
+					{reversal ? "reverted the title to" : "renamed the issue to"}{" "}
+					<Strong title={`Was “${change.from}”`}>“{change.to}”</Strong>
 				</>,
 			);
 		case "description":

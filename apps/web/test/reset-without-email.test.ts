@@ -77,6 +77,12 @@ describe("a server that sends no email", () => {
 		expect(fromGuide(LIST)).not.toContain("@");
 	});
 
+	it("prints the token only in the fragment of the link", () => {
+		expect(fromGuide(/echo "(https:\/\/your-server\/reset-password[^"]*)"/)).toBe(
+			"https://your-server/reset-password#$TOKEN",
+		);
+	});
+
 	it("lets whoever runs it help someone back in, as the guide says, once", async () => {
 		const email = "locked-out@reset.test";
 		const entered = await post("/sign-up/email", { name: "Ada", email, password: PASSWORD });
@@ -94,6 +100,16 @@ describe("a server that sends no email", () => {
 
 		const token = "a-token-as-openssl-would-make-it";
 		await track.db.prepare(statementFor(await idFromTheList(email), token)).run();
+		const legacy = await track.fetch(
+			`${origin}/api/auth/reset-password/${token}?callbackURL=${encodeURIComponent(`${origin}/reset-password`)}`,
+			{ redirect: "manual" },
+		);
+		expect(legacy.status).toBeLessThan(400);
+		const legacyLocation = new URL(legacy.headers.get("location") ?? "", origin);
+		expect(legacyLocation.pathname).toBe("/reset-password");
+		expect(legacyLocation.searchParams.get("token")).toBe(token);
+		expect(legacyLocation.searchParams.get("error")).toBeNull();
+
 		const opened = await track.fetch(`${origin}/reset-password?token=${token}`);
 		expect(opened.status).toBe(200);
 

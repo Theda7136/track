@@ -224,10 +224,16 @@ so it refuses to invite anyone as an agent or to give the role to anyone; only t
 plugin does. Code that decides what a role may do asks `isAdminRole` (in `packages/protocol`)
 rather than comparing with `member`, so an agent can never be taken for an admin.
 
-An invitation is for one email address and lasts seven days. Its link is `/invite/:id`. When email
-is on and the admin has verified their own address, Track emails the link (see
-[Email](#email)). Otherwise, the admin copies the link and sends it themselves. Accepting requires
-being signed in with the invited address; Better Auth checks that.
+An invitation is for one email address and lasts seven days. Its link is `/invite#id`: the bearer
+id stays in the fragment, which no request carries. The browser keeps one short-lived handoff per
+invitation in local storage while sign-in or verification leaves the page, binds that return with a
+random flow name rather than the bearer id, and clears only the matching handoff when the invitation
+is answered.
+An ordinary sign-out, signing out everywhere or deleting the account clears every handoff; the
+invite page's account-switch sign-out keeps them so the invited person can come back. Links made
+before this form, `/invite/:id`, still open until their invitations expire. When email is on and the admin has verified their own address, Track emails the
+link (see [Email](#email)). Otherwise, the admin copies the link and sends it themselves. Accepting
+requires being signed in with the invited address; Better Auth checks that.
 
 Where sign-up is open, which is the default, anyone can sign up with any address, so being signed
 in with the invited address proves nothing by itself. Where email is on, accepting also requires a verified address
@@ -758,6 +764,37 @@ The daily cron also deletes clients that were registered without a user (dynamic
 are over a day old, and have no consent and no refresh token still valid, because anyone can
 register one (`db/prune.ts`).
 
+#### External MCP façade
+
+`/mcp/external` is a separate read-only façade for outside AI applications, served only when
+`EXTERNAL_MCP` is `1` (staging, not production). It reuses the OAuth issuer and consent rows but
+requires the narrower `track:external-read` scope. Better Auth's post-login step sends the person
+to `/oauth/workspace`; the chosen workspace id becomes the consent's reference id, so the consent,
+the access token claim and every refresh of it stay tied to that one workspace. The façade looks
+the reference up for the exact `consent_id` in the token and uses the same workspace pinning as an
+agent key. Membership is still checked on every call; after a removal the grant check answers
+`401`, and the token endpoint refuses the refresh as invalid.
+
+An authorization request that omits `scope` receives the operator scope set, never the union a
+client stored while registering for both resources. The external resource's allowed scopes omit
+`profile` and `email`, so even a client that asks for them receives only the external read grant at
+this audience. Token issuance fails closed when an external grant has no workspace reference id;
+refreshing keeps the reference of the approval it is rotating rather than choosing the person's
+newest consent for the client.
+
+The façade registers only `list_workspaces`, `search_issues` and `get_issue`, no prompts or write
+tools. Registration is the enforcement point for tool visibility, and the tools still enforce
+their own schemas and pagination caps. A wrapping WorkspaceAccess pseudonymizes member email
+addresses before the shared read tools format them. Each accepted call is pre-written to D1's
+`external_mcp_audit` table and then marked success, error or refused; the row carries actor,
+client, consent, the verified pinned workspace, a fixed tool category, canonical-input hash,
+outcome and timestamps, never payloads. The daily prune closes a row still `started` after five
+minutes as an error before the thirty-day deletion. Unregistered tools are only the fixed
+`hidden-tool` category, even when their requested input names another workspace. The durable rate limiter
+applies per-client/person and per-client/workspace quotas. OAuth client,
+grant, key and sync internals remain authoritative in their existing tables; the façade adds no
+second source of truth.
+
 Each tool call resolves the workspace slug to the caller's membership in D1, as the sync gateway
 does, and then reads or mutates through the Durable Object's RPC (see
 [Server-side clients](#server-side-clients)). A workspace the caller does not belong to is
@@ -1186,6 +1223,14 @@ and a delta whose `from` is beyond its version plus one means it missed somethin
    everyone else's subscriptions and inbox. Archived issues are slim, without their comments,
    activity, proposals and pull requests (see [Archive](#archive)). It is served over HTTP so it can be compressed and
    fetched in parallel with the socket.
+   The object captures one oplog version and encodes the body in one synchronous transaction.
+   It consumes each ordered SQL cursor before returning any bytes. Later writes leave the
+   captured body intact, and the socket catches up from its version. Bodies up to 1 MiB stay
+   in memory. Larger bodies use chunks up to 64 KiB in transient object key-value storage,
+   outside the SQL tables copied by backup and jurisdiction moves. The object limits concurrent
+   captures and caps spills per member. Progress renews the idle deadline. EOF, cancellation,
+   a sealed move, or an object restart reclaims stored chunks. A full capture slot returns `503`
+   with `Retry-After`.
 2. The client opens the socket and sends `hello { protocol, clientId, since: snapshot.version }`.
 3. The server streams any ops after `since` as `delta` messages, then `ready { version }`. From
    then on the socket receives every new op live.
@@ -1562,9 +1607,19 @@ team's intake page (`/$workspace/team/$teamKey/intake`), oldest first. Search fi
 
 An admin can turn on a team's public request form (`team.update` with `intakeForm`), whose link,
 `/request/:workspaceId/:formKey`, anyone can fill in without an account. The key is 128 random
-bits the Durable Object makes each time the form is turned on (`Team.intakeFormKey`), so turning
-it off, or asking for a new link, retires the old one. It is in every member's replica, so any
-member can share the link. The gateway (`apps/web/src/server/intake-form.ts`) runs before
+bits the Durable Object makes each time the form is turned on, so turning it off, or asking for
+a new link, retires the old one. The key never replicates: a replica carries only whether the
+form is on (`Team.intakeForm`), and an admin reads the key itself from the object when they open
+the sharing dialog (`POST /api/intake/keys`, which checks the admin role in D1 and again in the
+object, and answers `no-store`). At rest the key is sealed like the reply keys', under the
+workspace object's name: a request looks its team up by the SHA-256 of the key it presents
+(`intake_form_key_hash`, indexed), so the envelope never opens on a request's path — only the
+admin's read and the wake's resealing open one. A deployment without `SECRETS_KEY` stores it in
+the clear with the same digest, and the wake's paged backfill seals what a workspace carried
+before, or what a key it replaced still closes, each write conditional on the row it scanned so
+a pause cannot undo a team's own change. A replica persisted before the keys left the protocol can hold
+the values it downloaded until its owner reconnects — the version bump discards it then — or
+until the link is deliberately replaced by turning the form off and on again. The gateway (`apps/web/src/server/intake-form.ts`) runs before
 TanStack Start and serves the form as a small page of its own:
 
 - **Turnstile keeps bots out.** The page embeds Cloudflare Turnstile, and a submission files
@@ -1589,7 +1644,9 @@ TanStack Start and serves the form as a small page of its own:
 
 An admin can also give a team an intake email address (`team.update` with `intakeEmail`):
 `<workspace id>.<key>@<INTAKE_EMAIL_DOMAIN>`, where the key is 80 random bits as 16 lowercase
-base32 characters (`Team.intakeEmailKey`), new each time the address is turned on. The address
+base32 characters, new each time the address is turned on. Like the form's key, it never
+replicates; an admin reads it through the same `no-store` read. It is sealed and digested at
+rest exactly as the form's key is (`intake_email_key_hash`). The address
 is lowercase, since mail systems may change its case, and the gateway finds the workspace by its
 id ignoring case. Teams usually forward their support address to it. Cloudflare Email Routing
 sends every address at the domain to the Worker's `email` handler, from one catch-all rule
@@ -1904,6 +1961,30 @@ removed. To keep the history readable:
   other history, is part of creating the issue and is not recorded.
 - The creation itself is not stored. The UI shows it from the issue's `creatorId` and
   `createdAt`, so issues older than activity still start their history correctly.
+
+A person can confirm undoing one title, priority or estimate entry from a direct agent patch limited
+to those fields. Before recording an eligible original as its own entry, the server checks
+whether a rule would answer the update or a webhook would queue it. Other direct edits keep
+the usual history merging. The replica compares the original write's version with the last
+confirmed write version of that field, so a later write to the same field makes Undo unavailable.
+The client sends the activity and issue IDs. The workspace looks up the original value in its
+private journal and checks the current field's exact version and client id. The undo expires
+after 30 days and applies only to live, unarchived issues. The reversal follows the ordinary
+issue update path under the person's name. Both entries stay distinct in the history, and the
+replica waits for the server's result.
+
+A person can select 2–20 direct agent title, priority or estimate entries on one issue, from one
+agent, for `activity.undoBatch`. This selection does not claim to represent an agent run. The
+object reads the private journal for every selected entry. For each field separately it orders
+edits by journal version, requires the latest exact version and client stamp on the issue, and
+requires every newer edit's stored predecessor stamp to identify the next selected edit. A
+missing predecessor cannot establish a link. Expired or stale chains fail per field, so a safe
+other field can still be restored. The earliest selected before-value is applied through the
+ordinary human issue update path, which keeps validation, rules and webhooks. A value already
+present does not change the issue or mark its originals reverted. A durable batch history entry
+names only the original entries actually restored and reports each selected field's outcome;
+ordinary inverse history remains separate. The client queues the request offline and waits for
+the server to confirm the result, without predicting a restored value.
 
 Deleting an issue sends delete ops for its comments, activity and proposals ahead of the issue's
 own, so clients drop them together. Deleting a label records nothing, and entries about it read

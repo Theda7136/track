@@ -59,8 +59,8 @@ const team: Team = {
 	cycles: null,
 	archiveAfterMonths: null,
 	closeAfterMonths: null,
-	intakeFormKey: null,
-	intakeEmailKey: null,
+	intakeForm: false,
+	intakeEmail: false,
 	intakeFollowers: [],
 	createdAt: 0,
 	updatedAt: 0,
@@ -287,6 +287,7 @@ class FakeWorkspace implements WorkspaceAccess {
 				updatedAt: Date.UTC(2026, 9, 27),
 				archivedAt: null,
 				intake: args.intake ?? false,
+				outboundExcluded: false,
 			});
 		} else if (mutation.name === "issue.update") {
 			const { id, patch } = mutation.args;
@@ -352,8 +353,8 @@ class FakeWorkspace implements WorkspaceAccess {
 				cycles: null,
 				archiveAfterMonths: null,
 				closeAfterMonths: null,
-				intakeFormKey: null,
-				intakeEmailKey: null,
+				intakeForm: false,
+				intakeEmail: false,
 				intakeFollowers: [],
 				createdAt: 0,
 				updatedAt: 0,

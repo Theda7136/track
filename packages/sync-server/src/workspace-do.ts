@@ -25,6 +25,7 @@ import {
 	issueDetailsRequest,
 	MEMBER_ROLES,
 	MUTATION_ID_RETENTION_MS,
+	type Mutation,
 	mutationSchema,
 	type NotificationSettings,
 	notificationSettingsPatch,
@@ -36,9 +37,11 @@ import {
 	type PullRequest,
 	type RejectReason,
 	type RestoreCounts,
+	type RulePreview,
 	reconcileWorkRunInput,
 	registerWorkRunInput,
 	reportWorkRunInput,
+	rulePreviewRequest,
 	type ServerMessage,
 	type Snapshot,
 	type Source,
@@ -49,7 +52,7 @@ import {
 	type WebhookPatch,
 	workRunTokenHash,
 } from "@gateweave/track-protocol";
-import { eq } from "drizzle-orm";
+import { eq, isNull } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/durable-sqlite";
 import { migrate } from "drizzle-orm/durable-sqlite/migrator";
 import { z } from "zod";
@@ -71,6 +74,8 @@ import { type BackupRow, readForBackup } from "./backup";
 import { advanceCycles, nextCycleChange } from "./cycles";
 import * as schema from "./db/schema";
 import { emailDeliveryId, recordDelivery, wasDelivered } from "./email-deliveries";
+import { flowsReleaseKey, flowsTarget } from "./flows-contract";
+import { findFlowsIssue, readFlowsTimeline, writeFlowsEvent } from "./flows-timeline";
 import { forgetPerson } from "./forget";
 import {
 	applyGitHubDelivery,
@@ -80,10 +85,19 @@ import {
 	githubDelivery,
 	githubInstallation,
 	listGitHubConnections,
+	maintainGitHubSecrets,
+	newSecret as newGitHubSecret,
 	rotateGitHubSecret,
 	verifyGitHubDelivery,
 } from "./github";
-import { fileRequest, findIntake, type IntakeTarget, intakeRequest } from "./intake";
+import {
+	fileRequest,
+	findIntake,
+	type IntakeTarget,
+	intakeKeyDigest,
+	intakeRequest,
+	maintainIntakeKeys,
+} from "./intake";
 import {
 	ChangeSet,
 	compact,
@@ -116,7 +130,7 @@ import {
 	thawAfterMove,
 	writeForMove,
 } from "./move";
-import { applyMutation } from "./mutations";
+import { applyMutation, type MutationPreparation, newEmailKey, newFormKey } from "./mutations";
 import {
 	type InboxDigest,
 	nextDigestAt,
@@ -164,14 +178,23 @@ import { nextReminderAt, remindDue } from "./reminders";
 import {
 	fileReply,
 	findReplyRequest,
+	findReplyTarget,
 	hasRequesterNotices,
+	maintainReplyKeys,
+	type PreparedReplyKey,
+	prepareReplyKey,
 	type RequesterNotice,
+	readRequesterNotices,
 	requesterReply,
-	takeRequesterNotices,
+	writeRequesterNotices,
 } from "./requesters";
+import { previewRule as evaluateRulePreview } from "./rules";
 import {
+	feedbackEventFromRaw,
+	feedbackProjectionHash,
 	nextSignalExpiry,
 	processSourceEvent,
+	pruneExpiredFeedbackReceipts,
 	pruneExpiredSignals,
 	type SourceEventResult,
 } from "./source-events";
@@ -193,8 +216,12 @@ import {
 	activeMember,
 	type Db,
 	type MemberProfile,
+	pruneSnapshotCaptures,
 	readSnapshot,
+	readSnapshotResponse,
 	removeMember,
+	SNAPSHOT_IDLE_MS,
+	SnapshotCapacityError,
 	toSource,
 	upsertMember,
 } from "./state";
@@ -205,10 +232,19 @@ import {
 	type StorageReservation,
 } from "./storage";
 import {
+	isSealedSecret,
+	SecretsKeyError,
+	type SecretsKeySettings,
+	type WebhookSealer,
+	webhookSealer,
+} from "./webhook-secrets";
+import {
 	createWebhook,
 	deleteWebhook,
 	deliverDue,
 	listWebhooks,
+	maintainWebhookSecrets,
+	newWebhookSecret,
 	nextDeliveryAt,
 	pruneDeliveries,
 	queueTest,
@@ -340,8 +376,27 @@ interface SocketState {
 }
 
 /** One instance per workspace. Owns the workspace's data and fans changes out to clients. */
+/**
+ * The member row as the write transaction stands: the row a mutation was queued with can
+ * outlive a role or membership change while preparation awaited, so the transaction grants
+ * what the row inside it says, and a membership that ended refuses.
+ */
+function revalidateMember(db: Db, member: schema.MemberRow): schema.MemberRow {
+	const current = activeMember(db, member.userId);
+	if (!current) throw new MutationRejected("forbidden", "Not a member of this workspace");
+	return current;
+}
+
 export class WorkspaceDO extends DurableObject {
 	readonly #db: Db;
+	readonly #env: Cloudflare.Env;
+	#sealer: Promise<WebhookSealer | null> | null = null;
+	#webhookSealerErrorLogged = false;
+	#replyKeyErrorLogged = false;
+	#activeSnapshotCaptures = new Map<
+		symbol,
+		{ memberId: string; capture: ReturnType<typeof readSnapshotResponse> }
+	>();
 	/**
 	 * Where a move (move.ts) has the workspace: frozen while it moves out, sealed once it has, or
 	 * taking a move's rows in. Kept in storage too; this saves reading it on every message.
@@ -350,9 +405,14 @@ export class WorkspaceDO extends DurableObject {
 
 	constructor(ctx: DurableObjectState, env: Cloudflare.Env) {
 		super(ctx, env);
+		this.#env = env;
 		this.#db = drizzle(ctx.storage, { schema });
 		ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair(PING, PONG));
 		void ctx.blockConcurrencyWhile(async () => {
+			// Streams are local to their creating instance. Any retained captures are orphaned.
+			ctx.storage.transactionSync(() =>
+				pruneSnapshotCaptures(ctx.storage, Number.POSITIVE_INFINITY),
+			);
 			// A sealed workspace has moved, and nothing runs here even after its copy is deleted.
 			this.#move = moveStateAtStart(ctx.storage, Date.now());
 			if (this.#move === "sealed") return;
@@ -368,8 +428,42 @@ export class WorkspaceDO extends DurableObject {
 				return;
 			}
 			// A half-filled copy runs nothing either, until the move that fills it starts it.
-			if (this.#move === null && (await ctx.storage.getAlarm()) === null) {
-				await ctx.storage.setAlarm(Date.now() + COMPACTION_INTERVAL_MS);
+			if (this.#move === null) {
+				// An object reached only by an id has no name to scope seals to. Webhook operations
+				// refuse it through #webhookSealer; do not break every other use of the object here.
+				// When the first page of the backfill says more, the continuation is prompt — but
+				// never at the cost of an alarm already due. One clock reading times it all.
+				const now = Date.now();
+				let backfillMore = false;
+				if (ctx.id.name) {
+					try {
+						const sealer = await this.#webhookSealer();
+						const transact = <T>(fn: () => T): T => ctx.storage.transactionSync(fn);
+						await maintainWebhookSecrets(this.#db, sealer, transact);
+						await maintainGitHubSecrets(this.#db, sealer, transact);
+						const repliesMore = await this.#replyKeyBackfill(sealer, transact);
+						const intakeMore = await this.#intakeKeyBackfill(sealer, transact);
+						backfillMore = repliesMore || intakeMore;
+					} catch (error) {
+						if (!(error instanceof SecretsKeyError)) throw error;
+						console.error("webhook secrets: sealing key invalid; webhook operations unavailable", {
+							setting: error.setting,
+						});
+						// The digests need no key, so they backfill even while sealing is unavailable.
+						const transact = <T>(fn: () => T): T => ctx.storage.transactionSync(fn);
+						const repliesMore = await this.#replyKeyBackfill(null, transact);
+						const intakeMore = await this.#intakeKeyBackfill(null, transact);
+						backfillMore = repliesMore || intakeMore;
+					}
+				}
+				const alarmAt = await ctx.storage.getAlarm();
+				if (backfillMore) {
+					// The first page says more: continue promptly — but never delay an alarm
+					// already due, and never leave the rest behind a far-future one.
+					if (alarmAt === null || alarmAt > now) await ctx.storage.setAlarm(now);
+				} else if (alarmAt === null) {
+					await ctx.storage.setAlarm(now + COMPACTION_INTERVAL_MS);
+				}
 			}
 		});
 	}
@@ -381,7 +475,75 @@ export class WorkspaceDO extends DurableObject {
 		const profile = memberProfile.parse(member);
 		this.#write(() => upsertMember(this.#db, profile, Date.now()));
 		this.#write(() => expireConnectSeals(this.#db, Date.now()));
-		return readSnapshot(this.#db, profile.id);
+		return readSnapshot(this.ctx.storage, this.#db, profile.id);
+	}
+
+	/** The authorized gateway transfers this body's bytes without cloning the snapshot over RPC. */
+	async snapshotResponse(
+		member: MemberProfile,
+		chunkBytes?: number,
+		memoryBytes?: number,
+	): Promise<Response> {
+		const profile = memberProfile.parse(member);
+		const moving = () =>
+			new Response(MOVING_MESSAGE, {
+				status: 503,
+				headers: { "Cache-Control": "no-store" },
+			});
+		if (this.#away()) return moving();
+		this.#write(() => upsertMember(this.#db, profile, Date.now()));
+		this.#write(() => expireConnectSeals(this.#db, Date.now()));
+		// Schedule cleanup before storing any chunks, so a crash after capture cannot strand them.
+		const expiry = Date.now() + SNAPSHOT_IDLE_MS;
+		const alarm = await this.ctx.storage.getAlarm();
+		if (this.#away()) return moving();
+		if (alarm === null || alarm > expiry) await this.ctx.storage.setAlarm(expiry);
+		if (this.#away()) return moving();
+		if (!activeMember(this.#db, profile.id)) {
+			return new Response("Workspace not found", {
+				status: 404,
+				headers: { "Cache-Control": "no-store" },
+			});
+		}
+		this.#reapSnapshotCaptures(Date.now());
+		const busy = () =>
+			new Response("Snapshot capacity is busy; retry shortly", {
+				status: 503,
+				headers: { "Cache-Control": "no-store", "Retry-After": "5" },
+			});
+		if (
+			this.#activeSnapshotCaptures.size >= 32 ||
+			[...this.#activeSnapshotCaptures.values()].filter((entry) => entry.memberId === profile.id)
+				.length >= 4
+		) {
+			return busy();
+		}
+		const token = Symbol();
+		try {
+			const capture = readSnapshotResponse(
+				this.ctx.storage,
+				this.#db,
+				profile.id,
+				() => !this.#away() && !!activeMember(this.#db, profile.id),
+				() => this.#activeSnapshotCaptures.delete(token),
+				chunkBytes,
+				memoryBytes,
+			);
+			this.#activeSnapshotCaptures.set(token, { memberId: profile.id, capture });
+			return capture.response;
+		} catch (error) {
+			if (error instanceof SnapshotCapacityError) return busy();
+			throw error;
+		}
+	}
+
+	#reapSnapshotCaptures(now: number): number | null {
+		let next = pruneSnapshotCaptures(this.ctx.storage, now);
+		for (const { capture } of this.#activeSnapshotCaptures.values()) {
+			if (capture.until <= now) capture.abort("Snapshot capture expired; retry");
+			else next = Math.min(next ?? capture.until, capture.until);
+		}
+		return next;
 	}
 
 	/**
@@ -431,6 +593,88 @@ export class WorkspaceDO extends DurableObject {
 			ok: true,
 			value: findArchivedIssuesPage(this.#db, request.data),
 		}));
+	}
+
+	/**
+	 * The shareable secrets of a team's ways in, for admins only: the request form link's key
+	 * and the intake email address's key, or null for each that is off. They never replicate;
+	 * this is the one read that hands them out, and the audit log hears nothing of it.
+	 */
+	async teamIntakeKeys(
+		member: MemberProfile,
+		teamId: string,
+	): Promise<WebhookResult<{ formKey: string | null; emailKey: string | null }>> {
+		const refused = this.#read(member, () => {
+			const row = activeMember(this.#db, member.id);
+			if (!row || !isAdminRole(row.role)) {
+				return {
+					ok: false as const,
+					reason: "forbidden" as const,
+					message: "Only workspace admins can read a team's intake keys",
+				};
+			}
+			const team = this.#db.select().from(schema.teams).where(eq(schema.teams.id, teamId)).get();
+			if (!team)
+				return { ok: false as const, reason: "not_found" as const, message: "Team not found" };
+			return { ok: true as const, value: { form: team.intakeFormKey, email: team.intakeEmailKey } };
+		});
+		if (!refused.ok) return refused;
+		// The admin's read opens the envelopes beside any transaction; a row no key of this
+		// deployment opens answers null rather than anything it holds, and logs fixed words only.
+		const sealer = await this.#sealerOrNull();
+		const open = async (stored: string | null): Promise<string | null> => {
+			if (stored === null || !isSealedSecret(stored)) return stored;
+			if (!sealer) {
+				this.#intakeKeyLogOnce();
+				return null;
+			}
+			try {
+				return await sealer.open(stored);
+			} catch {
+				this.#intakeKeyLogOnce();
+				return null;
+			}
+		};
+		return {
+			ok: true,
+			value: { formKey: await open(refused.value.form), emailKey: await open(refused.value.email) },
+		};
+	}
+
+	#intakeKeyUnreadableLogged = false;
+	#intakeKeyLogOnce(): void {
+		if (this.#intakeKeyUnreadableLogged) return;
+		this.#intakeKeyUnreadableLogged = true;
+		console.error("intake keys: a stored key cannot be opened; reads answer without it");
+	}
+
+	/**
+	 * A read-only preview of a draft rule on a live issue, for admins. It evaluates the same
+	 * trigger, conditions, destinations and comment template as a firing, but writes nothing:
+	 * no draft, issue, comment, rule log, counter, notification or delivery.
+	 */
+	rulePreview(member: MemberProfile, input: unknown): WebhookResult<RulePreview> {
+		const request = rulePreviewRequest.safeParse(input);
+		if (!request.success) return { ok: false, reason: "invalid", message: "Invalid rule preview" };
+		return this.#read(member, () => {
+			const row = activeMember(this.#db, member.id);
+			if (!row || !isAdminRole(row.role)) {
+				return {
+					ok: false,
+					reason: "forbidden",
+					message: "Only workspace admins can preview rules",
+				};
+			}
+			try {
+				const preview = evaluateRulePreview(this.#db, request.data);
+				return preview
+					? { ok: true, value: preview }
+					: { ok: false, reason: "not_found", message: "Issue not found" };
+			} catch (error) {
+				if (!(error instanceof MutationRejected)) throw error;
+				return { ok: false, reason: error.reason, message: error.message };
+			}
+		});
 	}
 
 	syncMember(member: MemberProfile): void {
@@ -499,6 +743,28 @@ export class WorkspaceDO extends DurableObject {
 		return findIssueById(this.#db, shortId.parse(id)) ?? null;
 	}
 
+	/** A live issue that may be sent to an external review service. */
+	flowsReviewIssue(id: string): Issue | null {
+		return findFlowsIssue(this.#db, shortId.parse(id));
+	}
+
+	/** The gateway has admitted the source and selected its one configured Track mapping. */
+	flowsSourceEvent(sourceId: string, keyId: string, target: unknown, raw: string | null) {
+		if (this.#move) return { status: 503 } as const;
+		const parsed = flowsTarget.safeParse(target);
+		if (!parsed.success) return { status: 400 } as const;
+		return this.#write(() =>
+			writeFlowsEvent(this.#db, parsed.data, sourceId, keyId, raw, Date.now()),
+		).response;
+	}
+
+	/** The gateway has checked the session and its workspace membership. */
+	flowsTimeline(memberId: string, issueId: string, releaseKey: string) {
+		if (this.#move || !activeMember(this.#db, memberId) || !this.flowsReviewIssue(issueId))
+			return null;
+		return readFlowsTimeline(this.#db, issueId, flowsReleaseKey.parse(releaseKey));
+	}
+
 	issueByKey(teamKey: string, number: number): Issue | null {
 		return (
 			findIssueByKey(this.#db, z.string().parse(teamKey), z.number().int().parse(number)) ?? null
@@ -559,7 +825,13 @@ export class WorkspaceDO extends DurableObject {
 	 * Applies a mutation exactly as a socket client's would be: same validation, same
 	 * idempotency by mutation id, same broadcast. Also refreshes the member's profile.
 	 */
-	mutate(member: MemberProfile, clientId: string, mutationId: string, body: unknown): MutateResult {
+	async mutate(
+		member: MemberProfile,
+		clientId: string,
+		mutationId: string,
+		body: unknown,
+		undoGroup?: string,
+	): Promise<MutateResult> {
 		const profile = memberProfile.parse(member);
 		shortId.parse(clientId);
 		shortId.parse(mutationId);
@@ -572,9 +844,11 @@ export class WorkspaceDO extends DurableObject {
 			return { ok: false, reason: "invalid", message: z.prettifyError(mutation.error) };
 		}
 		try {
-			const result = this.#write(() =>
-				applyMutation(this.#db, { member: row, clientId }, mutationId, mutation.data, Date.now()),
-			);
+			const group =
+				profile.role === "agent" && undoGroup && /^[a-f0-9]{64}$/.test(undoGroup)
+					? undoGroup
+					: undefined;
+			const result = await this.#enqueueMutation(row, clientId, mutationId, mutation.data, group);
 			return { ok: true, version: result.version, proposed: result.proposed ?? [] };
 		} catch (error) {
 			if (!(error instanceof MutationRejected)) throw error;
@@ -587,23 +861,25 @@ export class WorkspaceDO extends DurableObject {
 	 * whose result comes last. For a server writing many at once, such as a demo sandbox's sample
 	 * data: a call each would cross to the object's jurisdiction and back every time.
 	 */
-	mutateMany(
+	async mutateMany(
 		clientId: string,
 		steps: readonly { member: MemberProfile; mutationId: string; body: unknown }[],
-	): MutateResult[] {
+	): Promise<MutateResult[]> {
 		const results: MutateResult[] = [];
 		const parsed = z
 			.array(z.object({ member: memberProfile, mutationId: shortId, body: z.unknown() }))
 			.parse(steps);
 		for (const { member, mutationId, body } of parsed) {
-			const result = this.mutate(member, clientId, mutationId, body);
+			const result = await this.mutate(member, clientId, mutationId, body);
 			results.push(result);
 			if (!result.ok) break;
 		}
 		return results;
 	}
 
-	sourcesForAdmin(memberId: string): WebhookResult<(Source & { generation?: string })[]> {
+	sourcesForAdmin(
+		memberId: string,
+	): WebhookResult<(Source & { generation?: string; feedbackGeneration?: string })[]> {
 		const member = activeMember(this.#db, memberId);
 		if (!member || !isAdminRole(member.role)) {
 			return {
@@ -613,13 +889,22 @@ export class WorkspaceDO extends DurableObject {
 			};
 		}
 		this.#write(() => expireConnectSeals(this.#db, Date.now()));
+		const grants = this.#db
+			.select()
+			.from(schema.feedbackGrants)
+			.where(isNull(schema.feedbackGrants.revokedAt))
+			.all();
 		return {
 			ok: true,
 			value: this.#db
 				.select()
 				.from(schema.sources)
 				.all()
-				.map((row) => ({ ...toSource(row), generation: restoreGenerationOf(this.#db, row.id) })),
+				.map((row) => ({
+					...toSource(row),
+					generation: restoreGenerationOf(this.#db, row.id),
+					feedbackGeneration: grants.find((grant) => grant.sourceId === row.id)?.generation,
+				})),
 		};
 	}
 
@@ -684,7 +969,7 @@ export class WorkspaceDO extends DurableObject {
 		memberId: string,
 		command: SourceAdminAction,
 	):
-		| WebhookResult<Source & { keyId?: string; generation?: string }>
+		| WebhookResult<Source & { keyId?: string; generation?: string; feedbackGeneration?: string }>
 		| { ok: false; reason: "invalid"; message: string; retryAfter: number } {
 		const member = activeMember(this.#db, memberId);
 		if (!member || !isAdminRole(member.role)) {
@@ -714,15 +999,27 @@ export class WorkspaceDO extends DurableObject {
 	}
 
 	/** Adds a webhook. Its secret is in the result, and never again. */
-	createWebhook(
+	async createWebhook(
 		member: MemberProfile,
 		link: WorkspaceLink,
 		input: WebhookInput,
-	): WebhookResult<{ webhook: Webhook; secret: string }> {
+	): Promise<WebhookResult<{ webhook: Webhook; secret: string }>> {
+		// Rights before the key's health, so a stranger is refused before learning the key is bad.
+		const refusal = this.#adminRefusal(member, "webhooks");
+		if (refusal) return refusal;
+		const secret = newWebhookSecret();
+		let storedSecret: string;
+		try {
+			storedSecret = await this.#storedWebhookSecret(secret);
+		} catch (error) {
+			if (!(error instanceof SecretsKeyError)) throw error;
+			return { ok: false, reason: "invalid", message: `${error.setting} is invalid` };
+		}
+		// Rights may change while the secret seals, so check them again beside the transaction.
 		return this.#manage(member, () => {
 			saveLink(this.#db, link);
 			const now = Date.now();
-			const created = createWebhook(this.#db, link, input, now);
+			const created = createWebhook(this.#db, link, input, now, secret, storedSecret);
 			this.#audit(member, "webhook.created", webhookTarget(created.webhook), now);
 			return created;
 		});
@@ -778,10 +1075,22 @@ export class WorkspaceDO extends DurableObject {
 		});
 	}
 
-	rotateWebhookSecret(member: MemberProfile, id: string): WebhookResult<string> {
+	async rotateWebhookSecret(member: MemberProfile, id: string): Promise<WebhookResult<string>> {
+		// Rights before the key's health, so a stranger is refused before learning the key is bad.
+		const refusal = this.#adminRefusal(member, "webhooks");
+		if (refusal) return refusal;
+		const secret = newWebhookSecret();
+		let storedSecret: string;
+		try {
+			storedSecret = await this.#storedWebhookSecret(secret);
+		} catch (error) {
+			if (!(error instanceof SecretsKeyError)) throw error;
+			return { ok: false, reason: "invalid", message: `${error.setting} is invalid` };
+		}
+		// Rights may change while the secret seals, so check them again beside the transaction.
 		return this.#manage(member, () => {
 			const now = Date.now();
-			const secret = rotateSecret(this.#db, shortId.parse(id), now);
+			rotateSecret(this.#db, shortId.parse(id), now, secret, storedSecret);
 			const webhook = findWebhookRow(this.#db, shortId.parse(id));
 			if (webhook) this.#audit(member, "webhook.secretRotated", webhookTarget(webhook), now);
 			return secret;
@@ -808,14 +1117,26 @@ export class WorkspaceDO extends DurableObject {
 	}
 
 	/** Adds a connection. Its secret is in the result, and never again. */
-	createGitHubConnection(
+	async createGitHubConnection(
 		member: MemberProfile,
-	): WebhookResult<{ connection: GitHubConnection; secret: string }> {
+	): Promise<WebhookResult<{ connection: GitHubConnection; secret: string }>> {
+		// Rights before the key's health, so a stranger is refused before learning the key is bad.
+		const refusal = this.#adminRefusal(member, "GitHub connections");
+		if (refusal) return refusal;
+		const secret = newGitHubSecret();
+		let storedSecret: string;
+		try {
+			storedSecret = await this.#storedWebhookSecret(secret);
+		} catch (error) {
+			if (!(error instanceof SecretsKeyError)) throw error;
+			return { ok: false, reason: "invalid", message: `${error.setting} is invalid` };
+		}
+		// Rights may change while the secret seals, so check them again beside the transaction.
 		return this.#manage(
 			member,
 			() => {
 				const now = Date.now();
-				const created = createGitHubConnection(this.#db, member.id, now);
+				const created = createGitHubConnection(this.#db, member.id, now, secret, storedSecret);
 				const row = findGitHubRow(this.#db, created.connection.id);
 				if (row) this.#audit(member, "github.connected", githubTarget(row), now, { app: false });
 				return created;
@@ -852,11 +1173,23 @@ export class WorkspaceDO extends DurableObject {
 		);
 	}
 
-	rotateGitHubSecret(member: MemberProfile, id: string): WebhookResult<string> {
+	async rotateGitHubSecret(member: MemberProfile, id: string): Promise<WebhookResult<string>> {
+		// Rights before the key's health, so a stranger is refused before learning the key is bad.
+		const refusal = this.#adminRefusal(member, "GitHub connections");
+		if (refusal) return refusal;
+		const secret = newGitHubSecret();
+		let storedSecret: string;
+		try {
+			storedSecret = await this.#storedWebhookSecret(secret);
+		} catch (error) {
+			if (!(error instanceof SecretsKeyError)) throw error;
+			return { ok: false, reason: "invalid", message: `${error.setting} is invalid` };
+		}
+		// Rights may change while the secret seals, so check them again beside the transaction.
 		return this.#manage(
 			member,
 			() => {
-				const secret = rotateGitHubSecret(this.#db, shortId.parse(id));
+				rotateGitHubSecret(this.#db, shortId.parse(id), storedSecret);
 				const row = findGitHubRow(this.#db, shortId.parse(id));
 				if (row) this.#audit(member, "github.secretRotated", githubTarget(row), Date.now());
 				return secret;
@@ -967,14 +1300,18 @@ export class WorkspaceDO extends DurableObject {
 	 * The events gateway has found this source's key in D1. Check the source's row, and that the key
 	 * was not revoked since, before parsing.
 	 */
-	sourceEvent(
+	async sourceEvent(
 		sourceId: string,
 		keyId: string,
 		raw: string | null,
 		workspaceUrl: string,
-	): SourceEventResult {
+	): Promise<SourceEventResult> {
+		// Web Crypto is asynchronous, so the receipt proof is prepared outside the synchronous
+		// write. Admission parses and validates the same event again inside the transaction.
+		const feedback = feedbackEventFromRaw(raw);
+		const projectionHash = feedback ? await feedbackProjectionHash(feedback) : undefined;
 		return this.#write(() =>
-			processSourceEvent(this.#db, sourceId, keyId, raw, workspaceUrl, Date.now()),
+			processSourceEvent(this.#db, sourceId, keyId, raw, workspaceUrl, Date.now(), projectionHash),
 		).response;
 	}
 
@@ -1094,7 +1431,12 @@ export class WorkspaceDO extends DurableObject {
 		const parsed = githubDelivery.safeParse(input);
 		if (!parsed.success) return { status: 400 };
 		const delivery = parsed.data;
-		const verified = await verifyGitHubDelivery(this.#db, delivery, this.githubAppSecret());
+		const verified = await verifyGitHubDelivery(
+			this.#db,
+			delivery,
+			this.githubAppSecret(),
+			await this.#sealerOrNull(),
+		);
 		if (verified === null) return { status: 404 };
 		if (!verified) return { status: 401 };
 		this.#write(() => applyGitHubDelivery(this.#db, delivery, Date.now()));
@@ -1106,13 +1448,16 @@ export class WorkspaceDO extends DurableObject {
 	// channel's key is what admits them.
 
 	/** The team a request form's key opens, or null for a form that is off or never was. */
-	intakeForm(key: string): IntakeTarget | null {
-		return findIntake(this.#db, "form", z.string().max(64).parse(key));
+	async intakeForm(key: string): Promise<IntakeTarget | null> {
+		const resolution = await findIntake(this.#db, "form", z.string().max(64).parse(key));
+		// What the row stores is the write's business; a probe names the team and no more.
+		return resolution && { teamId: resolution.teamId, teamName: resolution.teamName };
 	}
 
 	/** The team an intake email key reaches, or null for an address that is off or never was. */
-	intakeEmail(key: string): IntakeTarget | null {
-		return findIntake(this.#db, "email", z.string().max(64).parse(key));
+	async intakeEmail(key: string): Promise<IntakeTarget | null> {
+		const resolution = await findIntake(this.#db, "email", z.string().max(64).parse(key));
+		return resolution && { teamId: resolution.teamId, teamName: resolution.teamName };
 	}
 
 	/**
@@ -1129,19 +1474,35 @@ export class WorkspaceDO extends DurableObject {
 	 * Files a request through a team's channel. False when it is off, or the request invalid. A mail
 	 * filed already is taken again and files nothing.
 	 */
-	fileRequest(input: unknown): boolean {
+	async fileRequest(input: unknown): Promise<boolean> {
 		const parsed = intakeRequest.safeParse(input);
 		if (!parsed.success) return false;
 		const request = parsed.data;
 		const { deliveryId } = request;
 		if (deliveryId && wasDelivered(this.#db, deliveryId)) return true;
+		// The key resolves beside the transaction, since its digest is asynchronous. What the
+		// write grants is validated again inside it: fileRequest files nothing unless the row
+		// still stores exactly the key value the resolution read, so a key renewed or turned off
+		// since the read cannot authorize a stale write.
+		const resolution = await findIntake(this.#db, request.via, request.key);
+		// The lookup's await gives a concurrent filing time to land: a delivery whose receipt
+		// exists by now is the success it was, even where the route has just changed under it.
+		if (!resolution) return deliveryId !== null && wasDelivered(this.#db, deliveryId);
 		let filed = false;
 		this.#write(() => {
 			const now = Date.now();
-			const outcome = fileRequest(this.#db, request, now);
+			// The delivery is checked again inside the transaction, as fileReply does: the
+			// digest's await beside it leaves a concurrent duplicate room to reach the receipt
+			// insert otherwise, which fails rather than answering the success that filed it.
+			if (deliveryId && wasDelivered(this.#db, deliveryId)) {
+				filed = true;
+				return { version: currentVersion(this.#db), ops: [] };
+			}
+			const outcome = fileRequest(this.#db, request, resolution, now);
 			filed = outcome !== null;
-			if (outcome && deliveryId) recordDelivery(this.#db, deliveryId, outcome.result.version, now);
-			return outcome?.result ?? { version: currentVersion(this.#db), ops: [] };
+			if (!outcome) return { version: currentVersion(this.#db), ops: [] };
+			if (deliveryId) recordDelivery(this.#db, deliveryId, outcome.result.version, now);
+			return outcome.result;
 		});
 		return filed;
 	}
@@ -1152,9 +1513,11 @@ export class WorkspaceDO extends DurableObject {
 	 * email gateway asks with the key alone before it reads the message, so mail to a made-up
 	 * address costs no parsing, and compares the sender once it has. Writes nothing.
 	 */
-	replyTarget(key: string): { email: string } | null {
+	async replyTarget(key: string): Promise<{ email: string } | null> {
 		const parsed = z.string().max(64).safeParse(key);
-		const request = parsed.success ? findReplyRequest(this.#db, parsed.data) : null;
+		const request = parsed.success
+			? await findReplyRequest(this.#db, parsed.data, await this.#sealerOrNull())
+			: null;
 		return request && { email: request.email };
 	}
 
@@ -1163,19 +1526,35 @@ export class WorkspaceDO extends DurableObject {
 	 * key no request has, another sender, a deleted request, or a reply that is invalid. A mail
 	 * filed already is taken again and files nothing.
 	 */
-	fileReply(input: unknown): boolean {
+	async fileReply(input: unknown): Promise<boolean> {
 		const parsed = requesterReply.safeParse(input);
 		if (!parsed.success) return false;
 		const reply = parsed.data;
 		const { deliveryId } = reply;
 		if (deliveryId && wasDelivered(this.#db, deliveryId)) return true;
+		// The key resolves beside the transaction, since opening seals is asynchronous. What the
+		// write grants is validated again inside it: the delivery is checked there, and fileReply
+		// holds the write to the same requester, sender and stored key the resolution read, so two
+		// deliveries of one mail cannot both file, and a key rotated or removed since the read
+		// cannot authorize a stale write.
+		const target = await findReplyTarget(
+			this.#db,
+			{ key: reply.key, from: reply.from },
+			await this.#sealerOrNull(),
+		);
+		if (!target) return false;
 		let filed = false;
 		this.#write(() => {
 			const now = Date.now();
-			const outcome = fileReply(this.#db, reply, now);
+			if (deliveryId && wasDelivered(this.#db, deliveryId)) {
+				filed = true;
+				return { version: currentVersion(this.#db), ops: [] };
+			}
+			const outcome = fileReply(this.#db, reply, target, now);
 			filed = outcome !== null;
-			if (outcome && deliveryId) recordDelivery(this.#db, deliveryId, outcome.version, now);
-			return outcome ?? { version: currentVersion(this.#db), ops: [] };
+			if (!outcome) return { version: currentVersion(this.#db), ops: [] };
+			if (deliveryId) recordDelivery(this.#db, deliveryId, outcome.version, now);
+			return outcome;
 		});
 		return filed;
 	}
@@ -1224,8 +1603,14 @@ export class WorkspaceDO extends DurableObject {
 
 	/** Seals the workspace once its copy is checked: it refuses everything from then on. */
 	async moveSeal(token: string): Promise<void> {
-		sealForMove(this.ctx.storage, token, Date.now());
+		this.ctx.storage.transactionSync(() => {
+			sealForMove(this.ctx.storage, token, Date.now());
+			pruneSnapshotCaptures(this.ctx.storage, Number.POSITIVE_INFINITY);
+		});
 		this.#move = "sealed";
+		for (const { capture } of this.#activeSnapshotCaptures.values()) {
+			capture.abort(MOVING_MESSAGE);
+		}
 		await this.ctx.storage.deleteAlarm();
 	}
 
@@ -1364,6 +1749,7 @@ export class WorkspaceDO extends DurableObject {
 			this.#move = null;
 		}
 		const now = Date.now();
+		this.#reapSnapshotCaptures(now);
 		this.#broadcast(this.ctx.storage.transactionSync(() => pruneExpiredSignals(this.#db, now)));
 		// Deliveries this queues go out below, in this same run.
 		this.#broadcast(this.ctx.storage.transactionSync(() => advanceCycles(this.#db, now)));
@@ -1376,6 +1762,7 @@ export class WorkspaceDO extends DurableObject {
 				compact(this.#db, now, RETENTION);
 				pruneDeliveries(this.#db, now);
 				pruneAudit(this.#db, now);
+				pruneExpiredFeedbackReceipts(this.#db, now);
 				const value = String(now + COMPACTION_INTERVAL_MS);
 				this.#db
 					.insert(schema.meta)
@@ -1394,7 +1781,25 @@ export class WorkspaceDO extends DurableObject {
 			),
 		);
 		const transact: Transact = (fn) => this.ctx.storage.transactionSync(fn);
-		const more = await deliverDue(this.#db, transact);
+		let sealer: WebhookSealer | null = null;
+		let webhookDeliveryUnavailable = false;
+		try {
+			sealer = await this.#webhookSealer();
+		} catch (error) {
+			webhookDeliveryUnavailable = true;
+			if (!this.#webhookSealerErrorLogged) {
+				this.#webhookSealerErrorLogged = true;
+				console.error("webhook: deliveries left pending; signing secrets unavailable", {
+					reason:
+						error instanceof SecretsKeyError
+							? `${error.setting} is invalid`
+							: error instanceof Error
+								? error.message
+								: "unknown",
+				});
+			}
+		}
+		const more = webhookDeliveryUnavailable ? false : await deliverDue(this.#db, transact, sealer);
 		const digests = this.ctx.storage.transactionSync(() => takeDueDigests(this.#db, Date.now()));
 		await Promise.all(
 			digests.map((digest) =>
@@ -1404,7 +1809,43 @@ export class WorkspaceDO extends DurableObject {
 			),
 		);
 		if (hasRequesterNotices(this.#db)) {
-			const notices = this.ctx.storage.transactionSync(() => takeRequesterNotices(this.#db));
+			const rows = this.ctx.storage.transactionSync(() => readRequesterNotices(this.#db));
+			// An invalid configured key is a misconfiguration, not an unsealed deployment: nothing
+			// is generated or persisted while it stands, so no plaintext key is written where the
+			// operator means sealing. A deployment that never configures the key seals nothing and
+			// keeps the legacy plaintext behavior, and a stored key nothing opens waits per row.
+			let keysInvalid = false;
+			let sealer: WebhookSealer | null = null;
+			try {
+				sealer = await this.#webhookSealer();
+			} catch (error) {
+				if (!(error instanceof SecretsKeyError)) throw error;
+				keysInvalid = true;
+			}
+			const keys = new Map<string, PreparedReplyKey>();
+			if (keysInvalid) {
+				if (!this.#replyKeyErrorLogged) {
+					this.#replyKeyErrorLogged = true;
+					console.error(
+						"secrets: the configured sealing key is invalid, so decisions wait unsent. Fix SECRETS_KEY (and SECRETS_KEY_PREVIOUS while rotating) to the deployment's keys",
+					);
+				}
+			}
+			for (const { requester } of rows) {
+				if (keysInvalid) break;
+				const key = await prepareReplyKey(requester.replyKey, sealer);
+				if (key) {
+					keys.set(requester.issueId, key);
+				} else if (!this.#replyKeyErrorLogged) {
+					this.#replyKeyErrorLogged = true;
+					console.error(
+						"secrets: a reply key no key of this deployment opens leaves its notice pending. Set SECRETS_KEY (and SECRETS_KEY_PREVIOUS while rotating) to the deployment's keys",
+					);
+				}
+			}
+			const notices = this.ctx.storage.transactionSync(() =>
+				writeRequesterNotices(this.#db, rows, keys),
+			);
 			await Promise.all(
 				notices.map((notice) =>
 					this.sendRequesterNotice(notice).catch((error) => {
@@ -1413,24 +1854,41 @@ export class WorkspaceDO extends DurableObject {
 				),
 			);
 		}
+		// The key backfill resumes a batch at a time, so a workspace with a long history catches
+		// up without spending its cold start on it. Its rows reply through the fallback meanwhile.
+		const repliesRemaining = this.ctx.id.name
+			? await this.#replyKeyBackfill(sealer, transact)
+			: false;
+		const intakeRemaining = this.ctx.id.name
+			? await this.#intakeKeyBackfill(sealer, transact)
+			: false;
+		const backfillRemaining = repliesRemaining || intakeRemaining;
 		// Cycles were just moved on, reminders sent, automations run and scheduled issues made, so one
 		// that is still due is a clock disagreement, or more than a batch: look again in a minute.
 		const soon = (at: number | null) =>
 			at === null ? Number.POSITIVE_INFINITY : Math.max(at, Date.now() + 60_000);
-		const next = more
-			? Date.now()
-			: Math.min(
-					this.#compactionDue(),
-					nextDeliveryAt(this.#db) ?? Number.POSITIVE_INFINITY,
-					nextDigestAt(this.#db) ?? Number.POSITIVE_INFINITY,
-					nextPushAt(this.#db) ?? Number.POSITIVE_INFINITY,
-					soon(nextSignalExpiry(this.#db)),
-					soon(nextCycleChange(this.#db, Date.now())),
-					soon(nextReminderAt(this.#db, Date.now())),
-					soon(nextAutomationsAt(this.#db)),
-					soon(nextRecurringAt(this.#db)),
-					soon(nextPanelDeadline(this.#db)),
-				);
+		const nextCaptureExpiry = this.#reapSnapshotCaptures(Date.now());
+		const deliveryAt = nextDeliveryAt(this.#db);
+		const nextDelivery =
+			webhookDeliveryUnavailable && deliveryAt !== null
+				? Math.max(deliveryAt, Date.now() + 60_000)
+				: (deliveryAt ?? Number.POSITIVE_INFINITY);
+		const next =
+			more || backfillRemaining
+				? Date.now()
+				: Math.min(
+						nextCaptureExpiry ?? Number.POSITIVE_INFINITY,
+						this.#compactionDue(),
+						nextDelivery,
+						nextDigestAt(this.#db) ?? Number.POSITIVE_INFINITY,
+						nextPushAt(this.#db) ?? Number.POSITIVE_INFINITY,
+						soon(nextSignalExpiry(this.#db)),
+						soon(nextCycleChange(this.#db, Date.now())),
+						soon(nextReminderAt(this.#db, Date.now())),
+						soon(nextAutomationsAt(this.#db)),
+						soon(nextRecurringAt(this.#db)),
+						soon(nextPanelDeadline(this.#db)),
+					);
 		await this.ctx.storage.setAlarm(next);
 	}
 
@@ -1484,20 +1942,198 @@ export class WorkspaceDO extends DurableObject {
 			return;
 		}
 
-		try {
-			const clientId = state.clientId;
-			const result = this.#write(() =>
-				applyMutation(this.#db, { member, clientId }, id, mutation.data, Date.now()),
+		const clientId = state.clientId;
+		void this.#enqueueMutation(member, clientId, id, mutation.data).then(
+			(result) => {
+				send(ws, { type: "ack", id, version: result.version });
+			},
+			(error) => {
+				if (!(error instanceof MutationRejected)) throw error;
+				send(ws, { type: "reject", id, reason: error.reason, message: error.message });
+			},
+		);
+	}
+
+	/**
+	 * Applies a mutation in the object's one queue. Sealing a new intake key and digesting it
+	 * are asynchronous, so the key material is prepared before the write, inside the queue item
+	 * itself: the queue's order is the order the mutations arrived, exactly as the synchronous
+	 * path applied them, and no write ever overlaps another.
+	 */
+	#mutationQueue: Promise<unknown> = Promise.resolve();
+
+	#enqueueMutation(
+		member: schema.MemberRow,
+		clientId: string,
+		mutationId: string,
+		mutation: Mutation,
+		undoGroup?: string,
+	): Promise<WriteResult> {
+		const task = this.#mutationQueue.then(async () => {
+			const preparation = await this.#prepareMutation(mutation);
+			return this.#write(() =>
+				applyMutation(
+					this.#db,
+					// The member the caller was read as can outlive a role or membership change
+					// while the write awaited preparation: what the transaction grants is the
+					// row as it stands inside it.
+					{ member: revalidateMember(this.#db, member), clientId, undoGroup },
+					mutationId,
+					mutation,
+					Date.now(),
+					preparation,
+				),
 			);
-			send(ws, { type: "ack", id, version: result.version });
+		});
+		this.#mutationQueue = task.then(
+			() => undefined,
+			() => undefined,
+		);
+		return task;
+	}
+
+	/**
+	 * The key material a team.update that opens a way in needs, sealed and digested where the
+	 * deployment seals. An unavailable sealing key refuses the turn rather than writing a key
+	 * plaintext where the deployment meant to seal; a deployment without the setting keeps its
+	 * intentional plaintext rows, digested all the same.
+	 */
+	async #prepareMutation(mutation: Mutation): Promise<MutationPreparation | undefined> {
+		if (mutation.name !== "team.update") return undefined;
+		const { intakeForm, intakeEmail } = mutation.args.patch;
+		if (intakeForm !== true && intakeEmail !== true) return undefined;
+		let sealer: WebhookSealer | null;
+		try {
+			sealer = await this.#webhookSealer();
 		} catch (error) {
-			if (!(error instanceof MutationRejected)) throw error;
-			send(ws, { type: "reject", id, reason: error.reason, message: error.message });
+			if (!(error instanceof SecretsKeyError)) throw error;
+			throw new MutationRejected(
+				"invalid",
+				"The server's key sealing is unavailable; turning a way in is refused rather than stored unsealed",
+			);
+		}
+		const material = async (plaintext: string) => ({
+			plaintext,
+			stored: sealer ? await sealer.seal(plaintext) : plaintext,
+			digest: await intakeKeyDigest(plaintext),
+		});
+		return {
+			intakeKeys: {
+				...(intakeForm === true && { form: await material(newFormKey()) }),
+				...(intakeEmail === true && { email: await material(newEmailKey()) }),
+			},
+		};
+	}
+
+	/** The deployment's secret-sealing settings. Tests and the app may narrow what the object gets. */
+	protected secretsKeySettings(): SecretsKeySettings {
+		return this.#env as unknown as SecretsKeySettings;
+	}
+
+	async #webhookSealer(): Promise<WebhookSealer | null> {
+		this.#sealer ??= webhookSealer(this.secretsKeySettings(), this.ctx.id.name);
+		return this.#sealer;
+	}
+
+	async #storedWebhookSecret(secret: string): Promise<string> {
+		const sealer = await this.#webhookSealer();
+		return sealer ? sealer.seal(secret) : secret;
+	}
+
+	/**
+	 * One page of the reply-key backfill against the durable progress state, which survives
+	 * restarts so a pass never re-reads the rows it already paged past. The state is one record
+	 * — the seal context, the cursor and the completion time — because a configuration change
+	 * halfway through a large pass must restart it from zero rather than resume behind the old
+	 * context's cursor and mark early rows done unprocessed. Rotation answers a different
+	 * context; restored storage carries no state; a finished pass stays finished for a day,
+	 * which is when anything unreadable gets its next chance. Answers whether another page may
+	 * remain.
+	 */
+	async #replyKeyBackfill(
+		sealer: WebhookSealer | null,
+		transact: <T>(fn: () => T) => T,
+	): Promise<boolean> {
+		const key = "replyKeyBackfill";
+		const context = sealer?.currentId ?? "plaintext";
+		const state = (await this.ctx.storage.get<{
+			context: string;
+			cursor: number;
+			doneAt: number | null;
+		}>(key)) as { context: string; cursor: number; doneAt: number | null } | undefined;
+		const sameContext = state?.context === context;
+		if (sameContext && state?.doneAt && Date.now() - state.doneAt < 24 * 60 * 60 * 1000) {
+			return false;
+		}
+		const cursor = sameContext ? (state?.cursor ?? 0) : 0;
+		const page = await maintainReplyKeys(this.#db, sealer, transact, cursor);
+		if (!page.more && page.cursor === 0) {
+			await this.ctx.storage.put(key, { context, cursor: 0, doneAt: Date.now() });
+			return false;
+		}
+		if (page.cursor !== cursor || !sameContext) {
+			await this.ctx.storage.put(key, { context, cursor: page.cursor, doneAt: null });
+		}
+		return page.more;
+	}
+
+	/**
+	 * One page of the intake-key backfill, against the same durable-progress rules as the
+	 * reply keys': the seal context restarts an interrupted pass rather than resuming behind
+	 * another context's cursor.
+	 */
+	async #intakeKeyBackfill(
+		sealer: WebhookSealer | null,
+		transact: <T>(fn: () => T) => T,
+	): Promise<boolean> {
+		const key = "intakeKeyBackfill";
+		const context = sealer?.currentId ?? "plaintext";
+		const state = (await this.ctx.storage.get<{
+			context: string;
+			cursor: number;
+			doneAt: number | null;
+		}>(key)) as { context: string; cursor: number; doneAt: number | null } | undefined;
+		const sameContext = state?.context === context;
+		if (sameContext && state?.doneAt && Date.now() - state.doneAt < 24 * 60 * 60 * 1000) {
+			return false;
+		}
+		const cursor = sameContext ? (state?.cursor ?? 0) : 0;
+		const page = await maintainIntakeKeys(this.#db, sealer, transact, cursor);
+		if (!page.more && page.cursor === 0) {
+			await this.ctx.storage.put(key, { context, cursor: 0, doneAt: Date.now() });
+			return false;
+		}
+		if (page.cursor !== cursor || !sameContext) {
+			await this.ctx.storage.put(key, { context, cursor: page.cursor, doneAt: null });
+		}
+		return page.more;
+	}
+
+	/**
+	 * The sealer for read paths that must not fail with the key: an invalid key answers null,
+	 * so sealed rows simply never open and their operations fail closed, as they do when no key
+	 * of the deployment opens them.
+	 */
+	async #sealerOrNull(): Promise<WebhookSealer | null> {
+		try {
+			return await this.#webhookSealer();
+		} catch (error) {
+			if (!(error instanceof SecretsKeyError)) throw error;
+			if (!this.#webhookSealerErrorLogged) {
+				this.#webhookSealerErrorLogged = true;
+				console.error("secrets: sealing key invalid; sealed rows fail closed", {
+					setting: error.setting,
+				});
+			}
+			return null;
 		}
 	}
 
 	/** Runs an admin's change to the workspace's settings in a transaction. Anyone else is refused. */
-	#manage<T>(member: MemberProfile, fn: () => T, what = "webhooks"): WebhookResult<T> {
+	#adminRefusal(
+		member: MemberProfile,
+		what: string,
+	): { ok: false; reason: "forbidden"; message: string } | null {
 		const profile = memberProfile.parse(member);
 		this.#write(() => upsertMember(this.#db, profile, Date.now()));
 		const row = activeMember(this.#db, profile.id);
@@ -1508,12 +2144,22 @@ export class WorkspaceDO extends DurableObject {
 				message: `Only workspace admins can manage ${what}`,
 			};
 		}
+		return null;
+	}
+
+	#transact<T>(fn: () => T): WebhookResult<T> {
 		try {
 			return { ok: true, value: this.ctx.storage.transactionSync(fn) };
 		} catch (error) {
 			if (!(error instanceof MutationRejected)) throw error;
 			return { ok: false, reason: error.reason, message: error.message };
 		}
+	}
+
+	#manage<T>(member: MemberProfile, fn: () => T, what = "webhooks"): WebhookResult<T> {
+		const refusal = this.#adminRefusal(member, what);
+		if (refusal) return refusal;
+		return this.#transact(fn);
 	}
 
 	/** Runs a member's read. Anyone who is not an active member here is refused; nothing is written. */

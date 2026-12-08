@@ -5,6 +5,7 @@ export { WorkspaceDO } from "@gateweave/track-sync-server";
 const MEMBERS: Record<string, MemberProfile> = {
 	alice: { id: "alice", name: "Alice", email: "alice@example.com", image: null, role: "owner" },
 	bob: { id: "bob", name: "Bob", email: "bob@example.com", image: null, role: "member" },
+	triage: { id: "triage", name: "Triage", email: "triage@example.com", image: null, role: "agent" },
 };
 
 /** Users removed from a workspace, as `workspace/user`. Memory is enough for one test run. */
@@ -48,7 +49,8 @@ export default {
 				},
 			});
 		}
-		if (request.method === "HEAD") return new Response(null, { status: 204 });
-		return Response.json(await stub.snapshot(member));
+		if (request.method === "HEAD")
+			return new Response(null, { status: 204, headers: { "Cache-Control": "no-store" } });
+		return stub.snapshotResponse(member, 512);
 	},
 } satisfies ExportedHandler<Cloudflare.Env>;

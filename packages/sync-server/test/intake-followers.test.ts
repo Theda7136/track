@@ -67,8 +67,9 @@ async function file(
 	via: "form" | "email",
 	{ title = "Please look at this", description = null as string | null } = {},
 ) {
-	const team = await teamOf(workspace);
-	const key = via === "form" ? team.intakeFormKey : team.intakeEmailKey;
+	const keys = await workspace.teamIntakeKeys(owner, TEAM_ID);
+	if (!keys.ok) throw new Error("Keys refused");
+	const key = via === "form" ? keys.value.formKey : keys.value.emailKey;
 	if (!key) throw new Error(`The ${via} is off`);
 	const before = new Set((await workspace.snapshot(owner)).issues.map((issue) => issue.id));
 	expect(
@@ -181,8 +182,22 @@ describe("following a team's intake", () => {
 			db.run(sql`drop table work_run_requests`);
 			db.run(sql`drop table signals`);
 			db.run(sql`drop table sources`);
+			db.run(sql`drop table agent_issue_edits`);
 			db.run(sql`drop table rule_logs`);
 			db.run(sql`drop table rules`);
+			db.run(sql`alter table activities drop column undo`);
+			db.run(sql`alter table webhooks drop column secret_start`);
+			db.run(sql`drop index requesters_reply_key_hash_idx`);
+			db.run(sql`alter table requesters drop column reply_key_hash`);
+			db.run(sql`drop index teams_intake_form_key_hash_idx`);
+			db.run(sql`drop index teams_intake_email_key_hash_idx`);
+			db.run(sql`alter table teams drop column intake_form_key_hash`);
+			db.run(sql`alter table teams drop column intake_email_key_hash`);
+			db.run(sql`drop table feedback_receipts`);
+			db.run(sql`drop table feedback_grants`);
+			db.run(sql`drop table outbound_excluded_issues`);
+			db.run(sql`drop table flows_transitions`);
+			db.run(sql`drop table flows_release_links`);
 			db.run(sql`delete from __drizzle_migrations where created_at >= ${followed.when}`);
 			await migrate(db, migrations);
 		});

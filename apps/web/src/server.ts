@@ -8,11 +8,22 @@ import { demoEnabled } from "./server/demo/mode";
 import { retryErasures } from "./server/erasure";
 import { handleEvent } from "./server/events";
 import { handleFileRequest, isFileRequest } from "./server/files";
+import { handleFlowsRequest, isFlowsRequest } from "./server/flows-pilot";
 import { handleGitHubRequest, isGitHubRequest } from "./server/github";
 import { handleGitHubAppRequest, isGitHubAppRequest } from "./server/github-app";
 import { handleIntakeEmail } from "./server/intake-email";
-import { handleIntakeFormRequest, isIntakeFormRequest } from "./server/intake-form";
-import { handleMcpRequest, isMcpRequest } from "./server/mcp";
+import {
+	handleIntakeFormRequest,
+	isIntakeFormRequest,
+	refuseProductionTurnstileTestKeys,
+} from "./server/intake-form";
+import { handleIntakeKeysRequest, isIntakeKeysRequest } from "./server/intake-keys";
+import { handleMcpRequest, isMcpRequest, mcpProtectedMetadata } from "./server/mcp";
+import {
+	externalMcpMetadata,
+	handleExternalMcpRequest,
+	isExternalMcpRequest,
+} from "./server/mcp/external";
 import { moveWorkspaces } from "./server/move";
 import { newNonce, withSecurityHeaders } from "./server/security-headers";
 import { handleSyncRequest, isSyncRequest } from "./server/sync";
@@ -43,14 +54,21 @@ function notSetUp() {
 	);
 }
 
-function route(request: Request, nonce: string): Response | Promise<Response> {
+async function route(request: Request, nonce: string): Promise<Response> {
 	if (!isSetUp()) return notSetUp();
 	const url = new URL(request.url);
 	if (url.pathname === "/api/events") return handleEvent(request);
 	if (isWorkRunRequest(url)) return handleWorkRunRequest(request);
+	if (isFlowsRequest(url)) return handleFlowsRequest(request);
+	if (isIntakeKeysRequest(url)) return handleIntakeKeysRequest(request);
 	// Sync is handled before TanStack Start so WebSocket upgrade responses pass through untouched.
 	if (isSyncRequest(url)) return handleSyncRequest(request);
 	if (isMcpRequest(url)) return handleMcpRequest(request);
+	if (isExternalMcpRequest(url)) return handleExternalMcpRequest(request);
+	const operatorMetadata = mcpProtectedMetadata(request);
+	if (operatorMetadata) return operatorMetadata;
+	const externalMetadata = externalMcpMetadata(request);
+	if (externalMetadata) return externalMetadata;
 	// Uploads stream to R2 as they arrive, without TanStack Start reading the body first.
 	if (isFileRequest(url)) return handleFileRequest(request);
 	// GitHub signs the raw body, so it reaches the workspace unread.
@@ -68,6 +86,7 @@ function route(request: Request, nonce: string): Response | Promise<Response> {
 
 export default {
 	async fetch(request) {
+		refuseProductionTurnstileTestKeys(env);
 		const nonce = newNonce();
 		const response = await route(request, nonce);
 		// Vite's dev server adds inline scripts of its own for hot reload, which have no nonce.

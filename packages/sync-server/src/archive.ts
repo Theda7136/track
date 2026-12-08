@@ -18,7 +18,16 @@ import {
 } from "drizzle-orm";
 import * as schema from "./db/schema";
 import { type ChangeSet, onlyArchived } from "./log";
-import { type Db, toActivity, toComment, toIssue, toProposal, toPullRequest } from "./state";
+import {
+	type Db,
+	isOutboundExcluded,
+	toActivity,
+	toComment,
+	toIssue,
+	toProposal,
+	toPullRequest,
+	toReplicaActivity,
+} from "./state";
 
 /**
  * Keeps replicas in step when an issue is archived or restored. Replicas hold an archived issue
@@ -50,7 +59,7 @@ export function syncArchive(
 		return;
 	}
 	for (const comment of comments) changes.put("comment", toComment(comment));
-	for (const activity of activities) changes.put("activity", toActivity(activity));
+	for (const activity of activities) changes.put("activity", toReplicaActivity(activity));
 	for (const proposal of proposals) changes.put("proposal", toProposal(proposal));
 	for (const pullRequest of pullRequests) changes.put("pullRequest", toPullRequest(pullRequest));
 }
@@ -70,7 +79,7 @@ export function findIssueDetails(db: Db, issueId: string): IssueDetails | undefi
 	if (!row) return undefined;
 	const rows = rowsOf(db, issueId);
 	return {
-		issue: toIssue(row),
+		issue: toIssue(row, isOutboundExcluded(db, row.id)),
 		comments: rows.comments.map(toComment),
 		activities: rows.activities.map(toActivity),
 		proposals: rows.proposals.map(toProposal),
@@ -97,7 +106,7 @@ export function findArchivedIssues(db: Db, teamId: string | null): ArchivedIssue
 			.where(archived)
 			.orderBy(asc(schema.issues.teamId), asc(schema.issues.number))
 			.all()
-			.map(toIssue),
+			.map((row) => toIssue(row, isOutboundExcluded(db, row.id))),
 		comments: db
 			.select(getTableColumns(schema.comments))
 			.from(schema.comments)
@@ -129,7 +138,7 @@ const ARCHIVE_WHOLE_BUDGET = 24 * 1024 * 1024;
  * numbers and flags, with every number at 16 digits and every flag `false`. Measured on real rows
  * in the sync tests, which fail when a column is added or dropped until these follow.
  */
-export const ARCHIVE_ROW_ALLOWANCE = { issue: 375, comment: 96, activity: 121 } as const;
+export const ARCHIVE_ROW_ALLOWANCE = { issue: 400, comment: 96, activity: 121 } as const;
 
 // The columns each kind of row sends, as `toIssue`, `toComment` and `toActivity` shape them.
 const { fieldStamps: _, deletedAt: __, ...issueColumns } = getTableColumns(schema.issues);
@@ -231,7 +240,7 @@ export function findArchivedIssuesPage(
 		}
 		// One issue at a time, rather than its page's ids in one query: the object binds at most
 		// 100 parameters a query, and this measures each issue as it goes.
-		const issue = toIssue(row);
+		const issue = toIssue(row, isOutboundExcluded(db, row.id));
 		const comments = db
 			.select()
 			.from(schema.comments)

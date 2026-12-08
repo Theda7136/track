@@ -42,7 +42,14 @@ import {
 	WORK_RUN_EXECUTORS,
 } from "@gateweave/track-protocol";
 import { sql } from "drizzle-orm";
-import { index, integer, sqliteTable, text, uniqueIndex } from "drizzle-orm/sqlite-core";
+import {
+	index,
+	integer,
+	primaryKey,
+	sqliteTable,
+	text,
+	uniqueIndex,
+} from "drizzle-orm/sqlite-core";
 
 /** Which write last touched a field. Used to detect concurrent edits to the same field. */
 export interface FieldStamp {
@@ -50,26 +57,39 @@ export interface FieldStamp {
 	clientId: string;
 }
 
-export const teams = sqliteTable("teams", {
-	id: text("id").primaryKey(),
-	key: text("key").notNull().unique(),
-	name: text("name").notNull(),
-	cycles: text("cycles", { mode: "json" }).$type<CycleSettings>(),
-	archiveAfterMonths: integer("archive_after_months"),
-	closeAfterMonths: integer("close_after_months"),
-	/** The secret in the link to the team's public request form; null while the form is off. */
-	intakeFormKey: text("intake_form_key").unique(),
-	/** The secret in the team's intake email address; null while it is off. */
-	intakeEmailKey: text("intake_email_key").unique(),
-	/** Who hears of each new request in the team's intake, by user id. */
-	intakeFollowers: text("intake_followers", { mode: "json" })
-		.$type<string[]>()
-		.notNull()
-		.default(sql`'[]'`),
-	issueCounter: integer("issue_counter").notNull().default(0),
-	createdAt: integer("created_at").notNull(),
-	updatedAt: integer("updated_at").notNull(),
-});
+export const teams = sqliteTable(
+	"teams",
+	{
+		id: text("id").primaryKey(),
+		key: text("key").notNull().unique(),
+		name: text("name").notNull(),
+		cycles: text("cycles", { mode: "json" }).$type<CycleSettings>(),
+		archiveAfterMonths: integer("archive_after_months"),
+		closeAfterMonths: integer("close_after_months"),
+		/** The secret in the link to the team's public request form, sealed where the deployment
+		 * seals; null while the form is off. */
+		intakeFormKey: text("intake_form_key").unique(),
+		/** The secret in the team's intake email address, sealed likewise; null while it is off. */
+		intakeEmailKey: text("intake_email_key").unique(),
+		/** SHA-256 of the form key in hex: what a presented key looks its team up by, so the row's
+		 * envelope never opens on a request's path. Null until the backfill reaches the row. */
+		intakeFormKeyHash: text("intake_form_key_hash"),
+		/** SHA-256 of the email key in hex, the same way. */
+		intakeEmailKeyHash: text("intake_email_key_hash"),
+		/** Who hears of each new request in the team's intake, by user id. */
+		intakeFollowers: text("intake_followers", { mode: "json" })
+			.$type<string[]>()
+			.notNull()
+			.default(sql`'[]'`),
+		issueCounter: integer("issue_counter").notNull().default(0),
+		createdAt: integer("created_at").notNull(),
+		updatedAt: integer("updated_at").notNull(),
+	},
+	(table) => [
+		uniqueIndex("teams_intake_form_key_hash_idx").on(table.intakeFormKeyHash),
+		uniqueIndex("teams_intake_email_key_hash_idx").on(table.intakeEmailKeyHash),
+	],
+);
 
 /**
  * Each team's statuses, keyed by team and key (see `statusId`). Removed ones keep their row, so
@@ -219,6 +239,10 @@ export const comments = sqliteTable(
 	(table) => [index("comments_issue_idx").on(table.issueId)],
 );
 
+export type ActivityUndo =
+	| { mutationId: string; until: number; version?: number; group?: string }
+	| { undoOfActivityId: string };
+
 /**
  * Issue history. Entries are written by issue mutations, rewritten when a later change merges
  * into them, and deleted when a change undoes them. Insertion order (rowid) finds the latest.
@@ -234,6 +258,7 @@ export const activities = sqliteTable(
 		change: text("change", { mode: "json" }).$type<ActivityChange>().notNull(),
 		proposedBy: text("proposed_by"),
 		source: text("source", { mode: "json" }).$type<ActivitySource>(),
+		undo: text("undo", { mode: "json" }).$type<ActivityUndo>(),
 		createdAt: integer("created_at").notNull(),
 		updatedAt: integer("updated_at").notNull(),
 	},
@@ -427,22 +452,31 @@ export const dueReminders = sqliteTable("due_reminders", {
  * they can be told once a person decides on it. Never sent to clients: the address is the
  * requester's, though the request's description names it too. A row goes once they are told.
  */
-export const requesters = sqliteTable("requesters", {
-	issueId: text("issue_id").primaryKey(),
-	/** The workspace, as the gateway that filed the request named it, for the email to name. */
-	workspaceId: text("workspace_id").notNull(),
-	email: text("email").notNull(),
-	/** A decision waiting to be emailed, or null while there is none. */
-	notice: text("notice", { enum: ["accepted", "declined"] }),
-	/** The reply that came with a decline, as Markdown. */
-	reply: text("reply"),
-	/**
-	 * The secret in the address the decision is sent with, where the requester's reply becomes a
-	 * comment on the request. Made when the decision is first emailed.
-	 */
-	replyKey: text("reply_key").unique(),
-	createdAt: integer("created_at").notNull(),
-});
+export const requesters = sqliteTable(
+	"requesters",
+	{
+		issueId: text("issue_id").primaryKey(),
+		/** The workspace, as the gateway that filed the request named it, for the email to name. */
+		workspaceId: text("workspace_id").notNull(),
+		email: text("email").notNull(),
+		/** A decision waiting to be emailed, or null while there is none. */
+		notice: text("notice", { enum: ["accepted", "declined"] }),
+		/** The reply that came with a decline, as Markdown. */
+		reply: text("reply"),
+		/**
+		 * The secret in the address the decision is sent with, where the requester's reply becomes a
+		 * comment on the request. Made when the decision is first emailed.
+		 */
+		replyKey: text("reply_key").unique(),
+		/**
+		 * SHA-256 of the key in hex: a presented key finds its row on the index without opening
+		 * every seal in the workspace. Null until the row is backfilled, which the wake pass does.
+		 */
+		replyKeyHash: text("reply_key_hash"),
+		createdAt: integer("created_at").notNull(),
+	},
+	(table) => [index("requesters_reply_key_hash_idx").on(table.replyKeyHash)],
+);
 
 /** Ordered log of every change. `version` is the workspace-wide sequence number. */
 export const oplog = sqliteTable("oplog", {
@@ -469,6 +503,25 @@ export const appliedMutations = sqliteTable(
 	(table) => [index("applied_mutations_at_idx").on(table.at)],
 );
 
+interface AgentIssueEdit {
+	/** The direct issue write's version. Its client id is in applied_mutations. */
+	version: number;
+	// Older rows omit previousStamp. Null records a field with no prior stamp.
+	priority?: { before: IssuePriority; after: IssuePriority; previousStamp?: FieldStamp | null };
+	estimate?: { before: number | null; after: number | null; previousStamp?: FieldStamp | null };
+	title?: { before: string; after: string; previousStamp?: FieldStamp | null };
+}
+
+/** Direct edits by an agent member, retained for as long as the mutation id. */
+export const agentIssueEdits = sqliteTable("agent_issue_edits", {
+	mutationId: text("mutation_id")
+		.primaryKey()
+		.references(() => appliedMutations.id, { onDelete: "cascade" }),
+	agentMemberId: text("agent_member_id").notNull(),
+	issueId: text("issue_id").notNull(),
+	edit: text("edit", { mode: "json" }).$type<AgentIssueEdit>().notNull(),
+});
+
 export const meta = sqliteTable("meta", {
 	key: text("key").primaryKey(),
 	value: text("value").notNull(),
@@ -481,8 +534,10 @@ export const webhooks = sqliteTable("webhooks", {
 	events: text("events", { mode: "json" }).$type<WebhookEventType[]>().notNull(),
 	teamId: text("team_id"),
 	agentId: text("agent_id"),
-	/** `whsec_` and base64. Kept as is, since signing needs it. */
+	/** `whsec_` and base64 when unsealed, or the deployment-sealed form of it. */
 	secret: text("secret").notNull(),
+	/** The plaintext secret's first characters, kept apart so the sealed secret stays hidden. */
+	secretStart: text("secret_start"),
 	active: integer("active", { mode: "boolean" }).notNull(),
 	createdAt: integer("created_at").notNull(),
 	updatedAt: integer("updated_at").notNull(),
@@ -597,6 +652,61 @@ export type GitHubConnectionRow = typeof githubConnections.$inferSelect;
 export type WebhookRow = typeof webhooks.$inferSelect;
 export type WebhookDeliveryRow = typeof webhookDeliveries.$inferSelect;
 export type AuditEventRow = typeof auditEvents.$inferSelect;
+
+/**
+ * Issues whose respondent-supplied content must never leave through outbound webhooks. The row
+ * has no cascade: deleting the issue must not widen what later payloads disclose.
+ */
+export const outboundExcludedIssues = sqliteTable("outbound_excluded_issues", {
+	issueId: text("issue_id").primaryKey(),
+});
+
+/**
+ * A source's exclusive authority to file feedback. The generation is random and immutable; a
+ * retarget revokes this row and adds another. No cascade: receipts for a removed source must
+ * still prove what they accepted, and an old generation must stay refused.
+ */
+export const feedbackGrants = sqliteTable(
+	"feedback_grants",
+	{
+		generation: text("generation").primaryKey(),
+		sourceId: text("source_id").notNull(),
+		teamId: text("team_id").notNull(),
+		title: text("title").notNull(),
+		createdAt: integer("created_at").notNull(),
+		revokedAt: integer("revoked_at"),
+	},
+	(table) => [
+		uniqueIndex("feedback_grants_source_active_idx")
+			.on(table.sourceId)
+			.where(sql`${table.revokedAt} IS NULL`),
+	],
+);
+
+/**
+ * The minimum proof of one feedback delivery. It carries no respondent text: the projection's
+ * SHA-256 distinguishes an exact retry from a different payload under the same delivery id.
+ * No cascade: the receipt must outlive its issue and source through the retry grace period.
+ */
+export const feedbackReceipts = sqliteTable(
+	"feedback_receipts",
+	{
+		generation: text("generation").notNull(),
+		deliveryId: text("delivery_id").notNull(),
+		projectionHash: text("projection_hash").notNull(),
+		issueId: text("issue_id").notNull(),
+		firstAt: integer("first_at").notNull(),
+		lastAt: integer("last_at").notNull(),
+		expiresAt: integer("expires_at").notNull(),
+	},
+	(table) => [
+		uniqueIndex("feedback_receipts_delivery_idx").on(table.generation, table.deliveryId),
+		index("feedback_receipts_expiry_idx").on(table.expiresAt),
+	],
+);
+
+export type FeedbackGrantRow = typeof feedbackGrants.$inferSelect;
+export type FeedbackReceiptRow = typeof feedbackReceipts.$inferSelect;
 
 export const sources = sqliteTable("sources", {
 	id: text("id").primaryKey(),
@@ -789,4 +899,32 @@ export const panelSeats = sqliteTable(
 		alias: text("alias"),
 	},
 	(table) => [uniqueIndex("panel_seats_member").on(table.panelId, table.memberId)],
+);
+
+export const flowsReleaseLinks = sqliteTable("flows_release_links", {
+	issueId: text("issue_id").primaryKey(),
+	releaseKey: text("release_key").notNull().unique(),
+	agentsSourceId: text("agents_source_id").notNull(),
+	growthSourceId: text("growth_source_id").notNull(),
+	agentsWorkspaceId: text("agents_workspace_id").notNull(),
+	agentsRunId: text("agents_run_id").notNull(),
+	flowRevision: text("flow_revision").notNull(),
+	signedSourceDigest: text("signed_source_digest").notNull(),
+});
+
+export const flowsTransitions = sqliteTable(
+	"flows_transitions",
+	{
+		releaseKey: text("release_key")
+			.notNull()
+			.references(() => flowsReleaseLinks.releaseKey),
+		transitionId: text("transition_id").notNull(),
+		sequence: integer("sequence").notNull(),
+		state: text("state", { enum: ["waiting", "unknown", "sent", "rejected", "failed"] }).notNull(),
+		providerRef: text("provider_ref"),
+	},
+	(t) => [
+		primaryKey({ columns: [t.releaseKey, t.transitionId] }),
+		uniqueIndex("flows_transition_sequence_idx").on(t.releaseKey, t.sequence),
+	],
 );

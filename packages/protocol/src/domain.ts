@@ -79,6 +79,12 @@ export const INTAKE_FORM_ACTOR_ID = "form";
  */
 export const INTAKE_EMAIL_ACTOR_ID = "email";
 
+/**
+ * The actor of feedback requests a connected Forms dispatcher files, on behalf of someone who is
+ * not a member. It is never a member's id.
+ */
+export const FEEDBACK_ACTOR_ID = "feedback";
+
 export interface Team {
 	id: string;
 	/** Short uppercase prefix for issue identifiers, e.g. `ENG` in `ENG-42`. */
@@ -97,16 +103,18 @@ export interface Team {
 	 */
 	closeAfterMonths: number | null;
 	/**
-	 * The secret part of the link to the team's public request form, which files requests into its
-	 * intake, or null when the form is off. The server makes a new one each time the form is
-	 * turned on, so turning it off and on again retires the old link.
+	 * Whether the team's public request form files requests into its intake. The link's secret
+	 * key never replicates: an admin reads it from the server when they share the link, and the
+	 * server makes a new one each time the form is turned on, so turning it off and on again
+	 * retires the old link.
 	 */
-	intakeFormKey: string | null;
+	intakeForm: boolean;
 	/**
-	 * The secret part of the team's intake email address, which files the email it gets into the
-	 * team's intake, or null when it is off. Like the form's key, a new one each time it is turned on.
+	 * Whether the team's intake email address files what it gets into the team's intake. Like
+	 * the form's key, the address's secret stays on the server, with a new one each time it is
+	 * turned on.
 	 */
-	intakeEmailKey: string | null;
+	intakeEmail: boolean;
 	/**
 	 * The people who hear of each new request in the team's intake, by user id. Each chooses for
 	 * themselves, and whoever turns the form or the address on starts out among them.
@@ -180,6 +188,8 @@ export interface Issue {
 	sortOrder: string;
 	/** Workspace version of the last write to this issue. Used as `baseVersion` for updates. */
 	version: number;
+	/** Confirmed field write versions for undo in the live replica. */
+	undoFieldVersions?: Partial<Record<IssueUndoField, number>>;
 	createdAt: number;
 	updatedAt: number;
 	/**
@@ -193,6 +203,12 @@ export interface Issue {
 	 * team's workflow or decline. Requests leave lists and boards but stay in search.
 	 */
 	intake: boolean;
+	/**
+	 * Whether the issue's contents must never leave the workspace through outbound copies:
+	 * respondent feedback filed through a protected intake. Written by the server at birth and
+	 * never changed; a mutation from a client cannot set or clear it.
+	 */
+	outboundExcluded: boolean;
 }
 
 /**
@@ -211,6 +227,7 @@ export const ARCHIVED_ISSUE_FIELDS = [
 	"cycleId",
 	"parentId",
 	"estimate",
+	"outboundExcluded",
 	"archivedAt",
 ] as const satisfies readonly (keyof Issue)[];
 
@@ -240,6 +257,7 @@ export function toSyncedIssue(issue: Issue): SyncedIssue {
 		cycleId: issue.cycleId,
 		parentId: issue.parentId,
 		estimate: issue.estimate,
+		outboundExcluded: issue.outboundExcluded,
 		archivedAt,
 	};
 }
@@ -377,11 +395,29 @@ export function relationOf(
 	}
 }
 
+export const ISSUE_UNDO_FIELDS = ["priority", "estimate", "title"] as const;
+export type IssueUndoField = (typeof ISSUE_UNDO_FIELDS)[number];
+
+export function isIssueUndoField(field: string): field is IssueUndoField {
+	return ISSUE_UNDO_FIELDS.some((candidate) => candidate === field);
+}
+
+export function isIssueUndoChange(
+	change: ActivityChange,
+): change is Extract<ActivityChange, { type: IssueUndoField }> {
+	return isIssueUndoField(change.type);
+}
+
 /**
  * What an activity entry records. Members and labels are referenced by id. Creation is not an
  * entry: an issue's `creatorId` and `createdAt` already say it.
  */
 export type ActivityChange =
+	| {
+			type: "undoBatch";
+			activityIds: string[];
+			fields: Partial<Record<IssueUndoField, "restored" | "unchanged" | "expired" | "stale">>;
+	  }
 	| { type: "signal"; from: SignalState; to: SignalState }
 	| { type: "title"; from: string; to: string }
 	| { type: "description" }
@@ -418,6 +454,14 @@ export interface Activity {
 	proposedBy: string | null;
 	/** The pull request or commit behind a change GitHub made. */
 	source: ActivitySource | null;
+	/** The deadline for asking the server to undo this direct agent edit. */
+	undoUntil?: number;
+	/** The version that wrote the field, for comparison in the live replica. */
+	undoVersion?: number;
+	/** An opaque reference shared by eligible edits that the agent reported as one run. */
+	undoGroup?: string;
+	/** The original activity this entry reverts. */
+	undoOfActivityId?: string;
 	createdAt: number;
 	updatedAt: number;
 }

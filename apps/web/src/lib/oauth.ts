@@ -5,26 +5,51 @@ import { z } from "zod";
 export interface ConsentRequest {
 	/** The app asking for access, as it named itself when it registered. */
 	clientName: string;
+	clientHost: string | null;
 	viewer: { email: string } | null;
+	/** The workspace chosen for an external read-only grant, when this flow has one. */
+	workspaceName: string | null;
+	/** The exact resource URI of the external read-only façade, where served. */
+	externalResource: string | null;
 }
 
 /** What the consent page shows. Null when the client does not exist or was disabled. */
 export const getConsentRequest = createServerFn({ method: "GET" })
-	.validator(z.string().min(1).max(256))
-	.handler(async ({ data: clientId }): Promise<ConsentRequest | null> => {
-		const { getAuth } = await import("#/server/auth");
+	.validator(
+		z.object({
+			clientId: z.string().min(1).max(256),
+			oauthQuery: z.string().min(1).max(16_384).nullable(),
+		}),
+	)
+	.handler(async ({ data: { clientId, oauthQuery } }): Promise<ConsentRequest | null> => {
+		const { externalMcpResource, externalWorkspaceNameOf, getAuth } = await import("#/server/auth");
 		const auth = getAuth();
 		const headers = getRequestHeaders();
 		const session = await auth.api.getSession({ headers });
-		if (!session) return { clientName: "", viewer: null };
+		if (!session) {
+			return {
+				clientName: "",
+				clientHost: null,
+				viewer: null,
+				workspaceName: null,
+				externalResource: null,
+			};
+		}
 		try {
 			const client = await auth.api.getOAuthClientPublic({
 				query: { client_id: clientId },
 				headers,
 			});
+			const identifier = URL.parse(client.client_id);
+			const workspaceName = oauthQuery
+				? await externalWorkspaceNameOf(oauthQuery, session.user.id)
+				: null;
 			return {
 				clientName: client.client_name?.trim() || "An unnamed app",
+				clientHost: identifier?.protocol === "https:" ? identifier.host : null,
 				viewer: { email: session.user.email },
+				workspaceName,
+				externalResource: externalMcpResource ?? null,
 			};
 		} catch {
 			return null;
@@ -50,6 +75,8 @@ export interface AssistantGrant {
 	/** What the app called itself, or null if it gave no name. */
 	name: string | null;
 	goesTo: string;
+	operatorAccess: boolean;
+	externalWorkspaces: ({ name: string; slug: string } | null)[];
 	allowedAt: number;
 	lastUsedAt: number | null;
 }
@@ -62,13 +89,25 @@ export const getAssistantGrants = createServerFn({ method: "GET" }).handler(
 		const session = await getAuth().api.getSession({ headers: getRequestHeaders() });
 		if (!session) return [];
 		const grants = await listGrants(db, session.user.id);
-		return grants.map(({ clientId, name, redirectUri, allowedAt, lastUsedAt }) => ({
-			clientId,
-			name,
-			goesTo: destination(redirectUri),
-			allowedAt,
-			lastUsedAt,
-		}));
+		return grants.map(
+			({
+				clientId,
+				name,
+				redirectUri,
+				operatorAccess,
+				externalWorkspaces,
+				allowedAt,
+				lastUsedAt,
+			}) => ({
+				clientId,
+				name,
+				goesTo: destination(redirectUri),
+				operatorAccess,
+				externalWorkspaces,
+				allowedAt,
+				lastUsedAt,
+			}),
+		);
 	},
 );
 

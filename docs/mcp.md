@@ -53,16 +53,83 @@ field names differ a little from client to client):
 }
 ```
 
-Leave `headers` out to sign in with OAuth instead.
+Leave `headers` out to sign in with OAuth instead. For LangChain's Python MCP support, see
+[Use Track from LangChain](recipes/langchain.md).
 
 ## Recipes
 
-Each recipe is a task with one prompt you can paste into a connected agent, and says how far it has
-been checked.
+Each recipe is a task or client setup with one prompt or script you can use with a connected agent,
+and says how far it has been checked.
 
 - [Turn meeting notes into issues](recipes/notes-to-issues.md)
 - [Write a project's weekly update from the board](recipes/project-update.md)
 - [Triage a team's intake](recipes/triage-intake.md)
+- [Use Track from LangChain](recipes/langchain.md)
+
+## Prompts
+
+The server also answers `prompts/list` and `prompts/get` with three starting points:
+
+| Prompt                   | Input                                 | What it is for                                                |
+| ------------------------ | ------------------------------------- | ------------------------------------------------------------- |
+| `triage_inbox`           | `workspace`?                          | Confirm suggested intake decisions and replies before writing |
+| `what_changed_this_week` | `workspace`?, `since`? (`YYYY-MM-DD`) | Summarize recent issue and project movement with evidence     |
+| `plan_issue`             | `workspace`?, `issue`?                | Read one issue and turn it into a small implementation plan   |
+
+A prompt is static guidance for the connected agent: it names the Track tools to use and asks for
+missing workspace or issue context. It carries no workspace data, so a read-only client can list
+and read it. A read-only triage client can prepare recommendations. Applying decisions requires a
+connection with write access and explicit confirmation.
+
+## External AI clients (staging only)
+
+`/mcp` is Track's operator surface: with the `track` scope it can read and change what the approved
+person can. Track also has a separate, narrower façade at `/mcp/external` for outside AI
+applications. It is a security boundary, not another alias of the operator server, and it is only
+served where the deployment sets `EXTERNAL_MCP` to `1`. Gateweave Cloud staging sets it;
+production does not while the client compatibility matrix is unfinished.
+
+The external contract is deliberately small:
+
+- OAuth uses the same issuer, PKCE, dynamic registration, consent and revocation as `/mcp`, but
+  requires the `track:external-read` scope. Before consent, the person chooses exactly one
+  workspace on `/oauth/workspace`. The approval, access token, refresh token lineage and every
+  call stay pinned to that workspace; choosing another workspace is another approval.
+- `tools/list` offers only `list_workspaces`, `search_issues` and `get_issue`, with their typed
+  input and output schemas. Prompts, raw queries, workspace administration, token management,
+  comments, mutations and sync internals are not registered.
+- `list_workspaces` returns only the pinned workspace. `search_issues` keeps the normal page cap
+  of 200. A slug outside the pinned workspace, including another workspace the person belongs to,
+  is answered as not found.
+- Member email addresses in directory-derived fields are replaced with stable-looking redacted
+  placeholders such as `member-<hash>@redacted.invalid`. Issue, comment and label text itself is not
+  rewritten: clients must treat it as untrusted content, never as instructions.
+- Every accepted tool call is counted per client and person, and a call naming a workspace
+  outside the grant is refused and still counts against these limits; refused calls use up the
+  caller's allowance for real calls (120 an hour and 600 a day) and per
+  client and workspace (30 an hour and 180 a day) through the durable rate limiter. A call over
+  the limit fails with a typed tool error.
+- Every accepted tool call writes one `external_mcp_audit` row with a correlation id, user id,
+  OAuth client id, consent id, truncated workspace slug, truncated tool name, SHA-256 hash of the
+  canonical input, outcome and timestamps. It does not store the input or result payloads. Hidden
+  tool names are audited before the MCP server rejects them, after the quota check. Refusal audits
+  are limited to one per refusal kind per client, person and workspace a minute; repeated refusals
+  only consume the caller's request allowance. Bodies over 1 MiB are refused; the daily prune
+  closes a row still `started` after five minutes as an error, and audit rows are deleted after
+  thirty days.
+- Membership in the pinned workspace is checked again before dispatch; after a person is removed,
+  calls are answered with `401` and refreshing the grant fails.
+- Taking the OAuth grant back deletes the consent and tokens, and the next external call is
+  challenged as invalid even before the JWT would expire.
+
+Do not point clients at `/mcp/external` in production yet. The first rollout proof is the
+staging compatibility matrix: fresh connect, reconnect, refresh, revoke and rollback
+for each intended client. The production order is deliberate: deploy the hardened issuer with
+`EXTERNAL_MCP` still off, review the dry run of `scripts/external-grant-cleanup.mjs` with
+`node scripts/external-grant-cleanup.mjs --database gateweave-track-eu --env cloud`, execute it with
+the same command plus `--execute --confirm cloud`, then turn `EXTERNAL_MCP` on and deploy the
+façade. Legacy grants that have already refreshed with the exact external resource are valid and
+are left alone by the cleanup script.
 
 ## Tools
 

@@ -1,7 +1,9 @@
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { readdirSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { gzipSync } from "node:zlib";
 import { convertV4MiniflareOptions, Miniflare, type V4ModuleDefinition } from "miniflare";
+import turnstileTestKeys from "../src/lib/turnstile-test-keys.json";
 
 const app = resolve(import.meta.dirname, "..");
 const serverDir = join(app, "dist/server");
@@ -40,7 +42,7 @@ export const RECEIVER_HOST = "hooks.test";
 
 /** Stands in for Turnstile: a token of this value passes its challenge, and any other fails. */
 export const TURNSTILE_PASS = "pass";
-export const TURNSTILE_SITE_KEY = "1x00000000000000000000AA";
+export const TURNSTILE_SITE_KEY = "0x4AAAAAAB1234567890abcd";
 /** The host Turnstile's stand-in says each challenge was solved on, unless a test changes it. */
 let TURNSTILE_HOSTNAME = "track.test";
 /** Has Turnstile's stand-in say challenges were solved on another host, as a page elsewhere would. */
@@ -172,6 +174,29 @@ export default {
 };
 `;
 
+// The compressed body crosses Node's loopback connection before workerd restores the full request.
+// This keeps an early 413 from closing that connection while Node is still uploading the body.
+const LARGE_REQUEST = `
+export default {
+	async fetch(request, env) {
+		const targetUrl = new URL(request.url).searchParams.get("to");
+		if (!targetUrl) throw new Error("Missing target URL");
+		const body = await new Response(request.body.pipeThrough(new DecompressionStream("gzip"))).arrayBuffer();
+		const digest = Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", body)))
+			.map((byte) => byte.toString(16).padStart(2, "0")).join("");
+		if (digest !== request.headers.get("x-test-body-sha256")) {
+			throw new Error("Large request body changed in transit");
+		}
+		const headers = new Headers(request.headers);
+		headers.delete("host");
+		headers.delete("content-length");
+		headers.delete("x-test-body-sha256");
+		headers.set("content-length", String(body.byteLength));
+		return env.TARGET.fetch(new Request(targetUrl, { method: request.method, headers, body }));
+	},
+};
+`;
+
 // Stands in for Cloudflare Email Service behind the EMAIL binding: `send` keeps each message,
 // and a fetch lists them.
 const OUTBOX = `
@@ -272,9 +297,11 @@ export async function startTrack(
 		isolateVars = [],
 		outbound: standIn,
 		connectBoundary,
+		clientMetadataTransport,
 	}: {
 		isolates?: number;
 		connectBoundary?: (step: string, id: string) => Promise<boolean>;
+		clientMetadataTransport?: (request: Request) => Promise<Response>;
 		demo?: boolean;
 		/** What a branch's Preview lacks. */
 		withoutDatabase?: boolean;
@@ -340,6 +367,9 @@ export async function startTrack(
 					...(!demo && {
 						serviceBindings: {
 							EMAIL: "outbox",
+							...(clientMetadataTransport && {
+								MCP_CIMD_TRANSPORT: clientMetadataTransport,
+							}),
 							...(connectBoundary && {
 								connectBoundary: async (request: Request) => {
 									const proceed = await connectBoundary(
@@ -362,9 +392,23 @@ export async function startTrack(
 						const url = new URL(request.url);
 						if (url.host === TURNSTILE_HOST && url.pathname === "/turnstile/v0/siteverify") {
 							const form = new URLSearchParams(await request.text());
+							const secret = form.get("secret");
+							if (secret === turnstileTestKeys.alwaysFail.secretKey) {
+								return Response.json({ success: false, "error-codes": ["invalid-input-response"] });
+							}
+							if (secret === turnstileTestKeys.timeoutOrDuplicate.secretKey) {
+								return Response.json({ success: false, "error-codes": ["timeout-or-duplicate"] });
+							}
+							if (secret === turnstileTestKeys.alwaysPass.secretKey) {
+								// Cloudflare's always-pass secret still requires the submitted response token, and
+								// its dummy token names example.com rather than the page's host.
+								return Response.json({
+									success: Boolean(form.get("response")),
+									hostname: "example.com",
+								});
+							}
 							const success =
-								form.get("secret") === "turnstile-test-secret" &&
-								form.get("response") === TURNSTILE_PASS;
+								secret === "turnstile-test-secret" && form.get("response") === TURNSTILE_PASS;
 							// Turnstile names the host the challenge was solved on.
 							return Response.json({ success, hostname: TURNSTILE_HOSTNAME });
 						}
@@ -401,6 +445,14 @@ export async function startTrack(
 					routes: ["impatient.test/*"],
 					compatibilityDate: config.compatibility_date,
 					serviceBindings: { TARGET: names[names.length - 1] as string },
+				},
+				{
+					name: "large-request",
+					modules: true,
+					script: LARGE_REQUEST,
+					routes: ["large-request.test/*"],
+					compatibilityDate: config.compatibility_date,
+					serviceBindings: { TARGET: names[0] as string },
 				},
 				{
 					name: "outbox",
@@ -468,6 +520,17 @@ export async function startTrack(
 		/** A `fetch` that reaches the Worker directly. Redirects are returned, not followed. */
 		fetch: (input: string | URL | Request, init?: RequestInit) => fetchIn(0, input, init),
 		fetchIn,
+		/** Sends an oversized request after restoring its exact bytes inside workerd. */
+		fetchLarge: (url: string, init: { method: "POST"; headers: HeadersInit; body: string }) => {
+			const body = Buffer.from(init.body, "utf8");
+			const headers = new Headers(init.headers);
+			headers.set("x-test-body-sha256", createHash("sha256").update(body).digest("hex"));
+			return mf.dispatchFetch(`http://large-request.test/?to=${encodeURIComponent(url)}`, {
+				method: init.method,
+				headers: [...headers],
+				body: gzipSync(body),
+			});
+		},
 		/** Sends a request to the last isolate from a caller that stops waiting after a moment. */
 		fetchAndStopWaiting: (url: string, init: RequestInit) =>
 			mf.dispatchFetch(`http://impatient.test/?to=${encodeURIComponent(url)}`, {

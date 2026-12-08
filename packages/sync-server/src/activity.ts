@@ -24,12 +24,26 @@ interface LatestEntry {
 	change: ActivityChange;
 	proposedBy: string | null;
 	source?: ActivitySource | null;
+	undo?: schema.ActivityUndo | null;
 	updatedAt: number;
 }
 
 interface IssueOrigin {
 	creatorId: string;
 	createdAt: number;
+}
+
+function isDraftingChange(
+	issue: IssueOrigin,
+	actorId: string,
+	change: ActivityChange,
+	now: number,
+): boolean {
+	return (
+		(change.type === "title" || change.type === "description") &&
+		actorId === issue.creatorId &&
+		now - issue.createdAt <= ACTIVITY_MERGE_WINDOW_MS
+	);
 }
 
 /**
@@ -51,16 +65,13 @@ export function mergeActivity(
 ): MergeDecision {
 	if (proposedBy !== null || source !== null) return append;
 	if (!latest) {
-		const drafting =
-			actorId === issue.creatorId &&
-			now - issue.createdAt <= ACTIVITY_MERGE_WINDOW_MS &&
-			(change.type === "title" || change.type === "description");
-		return drafting ? { kind: "skip" } : { kind: "append" };
+		return isDraftingChange(issue, actorId, change, now) ? { kind: "skip" } : append;
 	}
 	if (
 		latest.actorId !== actorId ||
 		latest.proposedBy !== null ||
 		(latest.source ?? null) !== null ||
+		(latest.undo ?? null) !== null ||
 		now - latest.updatedAt > ACTIVITY_MERGE_WINDOW_MS
 	) {
 		return { kind: "append" };
@@ -68,6 +79,8 @@ export function mergeActivity(
 
 	const previous = latest.change;
 	switch (change.type) {
+		case "undoBatch":
+			return append;
 		case "comment":
 			return previous.type === "comment" && previous.commentId === change.commentId
 				? { kind: "skip" }
@@ -122,6 +135,11 @@ function retarget(change: Extract<ActivityChange, { from: unknown; to: unknown }
 	return change.from === change.to ? { kind: "remove" } : { kind: "replace", change };
 }
 
+export type ActivityRecording =
+	| { candidates: schema.ActivityRow[] }
+	| { undoOfActivityId: string }
+	| { standalone: true };
+
 /**
  * Adds a change to an issue's history. Runs inside the mutation's transaction. `proposedBy` is
  * the agent whose proposal the actor accepted, if any, and `source` the pull request or commit
@@ -135,16 +153,30 @@ export function recordActivity(
 	change: ActivityChange,
 	proposedBy: string | null = null,
 	source: ActivitySource | null = null,
+	history?: ActivityRecording,
 ): void {
-	const latest = db
-		.select()
-		.from(schema.activities)
-		.where(eq(schema.activities.issueId, issue.id))
-		.orderBy(sql`rowid desc`)
-		.limit(1)
-		.get();
+	// Undo candidates need their own entries, but the creator's initial drafting still has no entry.
+	const possibleDraft =
+		history &&
+		"candidates" in history &&
+		proposedBy === null &&
+		source === null &&
+		isDraftingChange(issue, actorId, change, changes.now);
+	const latest =
+		history && !possibleDraft
+			? undefined
+			: db
+					.select()
+					.from(schema.activities)
+					.where(eq(schema.activities.issueId, issue.id))
+					.orderBy(sql`rowid desc`)
+					.limit(1)
+					.get();
+	if (possibleDraft && !latest) return;
 
-	const decision = mergeActivity(latest, issue, actorId, change, changes.now, proposedBy, source);
+	const decision = history
+		? append
+		: mergeActivity(latest, issue, actorId, change, changes.now, proposedBy, source);
 	if (decision.kind === "skip") return;
 
 	if (decision.kind === "append" || !latest) {
@@ -155,11 +187,13 @@ export function recordActivity(
 			change,
 			proposedBy,
 			source,
+			undo: history && "undoOfActivityId" in history ? history : null,
 			createdAt: changes.now,
 			updatedAt: changes.now,
 		};
 		db.insert(schema.activities).values(row).run();
 		changes.put("activity", toActivity(row));
+		if (history && "candidates" in history) history.candidates.push(row);
 	} else if (decision.kind === "replace") {
 		const row = db
 			.update(schema.activities)

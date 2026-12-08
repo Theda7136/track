@@ -77,7 +77,7 @@ async function workspace(client: string, owner: Person, name: string, slug: stri
 interface AgentInfo {
 	id: string;
 	name: string;
-	keys: { id: string; start: string; lastUsedAt: number | null }[];
+	keys: { id: string; start: string; lastUsedAt: number | null; expiresAt: number | null }[];
 }
 
 function createAgent(client: string, admin: Person, organizationId: string, name: string) {
@@ -86,19 +86,24 @@ function createAgent(client: string, admin: Person, organizationId: string, name
 	);
 }
 
-async function connect(key: string) {
+async function connect(key: string, runId?: string) {
 	const client = new Client({ name: "triage", version: "1.0.0" });
 	await client.connect(
 		new StreamableHTTPClientTransport(new URL(`${origin}/mcp`), {
 			fetch: track.fetch,
-			requestInit: { headers: { authorization: `Bearer ${key}` } },
+			requestInit: {
+				headers: {
+					authorization: `Bearer ${key}`,
+					...(runId && { "X-Gateweave-Run-Id": runId }),
+				},
+			},
 		}),
 	);
 	return client;
 }
 
 /** What /mcp answers to an MCP client starting a session with this key. */
-async function mcpStatus(key: string) {
+async function mcpResponse(key: string) {
 	const response = await track.fetch(`${origin}/mcp`, {
 		method: "POST",
 		headers: {
@@ -117,7 +122,11 @@ async function mcpStatus(key: string) {
 			},
 		}),
 	});
-	return response.status;
+	return response;
+}
+
+async function mcpStatus(key: string) {
+	return (await mcpResponse(key)).status;
 }
 
 async function userExists(id: string) {
@@ -611,6 +620,61 @@ it("WEB-87: an admin reads the current assignment's approval from Track's own pa
 });
 
 describe("agent members, in the Workers runtime", () => {
+	it("groups only eligible edits authenticated in the same reported run", async () => {
+		const client = "203.0.113.15";
+		const owner = await signUp(client, "Group owner", "group-owner@example.com");
+		const slug = "run-group";
+		const workspaceId = await workspace(client, owner, "Run groups", slug);
+		const profile = { ...owner, role: "owner" as const, image: null };
+		const { teams } = await track.rpc<Directory>(workspaceId, "directory");
+		const team = teams[0];
+		if (!team) throw new Error("Missing team");
+		const { key, agent } = await createAgent(client, owner, workspaceId, "Run reporter");
+		expect(
+			await track.mutate(workspaceId, profile, {
+				name: "issue.create",
+				args: { id: "grouped", teamId: team.id, title: "Initial title", sortOrder: "a0" },
+			}),
+		).toMatchObject({ ok: true });
+
+		const runId = crypto.randomUUID();
+		async function edit(run: string | undefined, ...patches: object[]) {
+			const mcp = await connect(key, run);
+			try {
+				for (const patch of patches) {
+					const result = await mcp.callTool({
+						name: "update_issue",
+						arguments: { workspace: slug, key: "ENG-1", ...patch },
+					});
+					expect(result.isError).not.toBe(true);
+				}
+			} finally {
+				await mcp.close();
+			}
+		}
+		await edit(runId, { title: "First run title" }, { estimate: 5 });
+		await edit(crypto.randomUUID(), { priority: "urgent" });
+		await edit("bad-run", { estimate: 8 });
+		await edit(undefined, { title: "Without a run" });
+
+		const { activities } = await track.rpc<Snapshot>(workspaceId, "snapshot", profile);
+		const edits = activities.filter((row) => row.actorId === agent.id && row.undoUntil);
+		expect(edits).toHaveLength(5);
+		const firstTitle = edits.find(
+			(row) => row.change.type === "title" && row.change.to === "First run title",
+		);
+		const firstEstimate = edits.find(
+			(row) => row.change.type === "estimate" && row.change.to === 5,
+		);
+		const secondRun = edits.find((row) => row.change.type === "priority");
+		expect(firstTitle?.undoGroup).toMatch(/^[a-f0-9]{64}$/);
+		expect(firstEstimate?.undoGroup).toBe(firstTitle?.undoGroup);
+		expect(secondRun?.undoGroup).toMatch(/^[a-f0-9]{64}$/);
+		expect(secondRun?.undoGroup).not.toBe(firstTitle?.undoGroup);
+		expect(edits.filter((row) => row.undoGroup === undefined)).toHaveLength(2);
+		expect(JSON.stringify(edits)).not.toContain(runId);
+	});
+
 	it("lets an admin make an agent that works in its workspace over MCP, as itself", async () => {
 		const client = "203.0.113.10";
 		const maya = await signUp(client, "Maya Chen", "maya@example.com");
@@ -661,6 +725,62 @@ describe("agent members, in the Workers runtime", () => {
 		);
 		expect(listed?.keys[0]?.lastUsedAt).toEqual(expect.any(Number));
 		expect(track.outbound).toEqual([]);
+	});
+
+	it("accepts an expiry on creation, shows it, and refuses the key one second after it", async () => {
+		const client = "203.0.113.13";
+		const owner = await signUp(client, "Expiry Owner", "expiry-owner@example.com");
+		const acme = await workspace(client, owner, "Expiry Co", "expiry-co");
+		const firstExpiry = Date.now() + 24 * 3600_000;
+		const created = await ok<{ agent: AgentInfo; key: string }>(
+			authApi("/agents/create", {
+				client,
+				cookie: owner.cookie,
+				body: { organizationId: acme, name: "Expiring triage", expiresAt: firstExpiry },
+			}),
+		);
+		expect(created.agent.keys[0]?.expiresAt).toBe(firstExpiry);
+
+		const secondExpiry = Date.now() + 48 * 3600_000;
+		const second = await ok<{ key: { id: string; expiresAt: number | null }; secret: string }>(
+			authApi("/agents/create-key", {
+				client,
+				cookie: owner.cookie,
+				body: { agentId: created.agent.id, expiresAt: secondExpiry },
+			}),
+		);
+		expect(second.key.expiresAt).toBe(secondExpiry);
+		const [listed] = await ok<AgentInfo[]>(
+			authApi(`/agents/list?organizationId=${acme}`, { client, cookie: owner.cookie }),
+		);
+		expect(listed?.keys.map(({ expiresAt }) => expiresAt)).toEqual(
+			expect.arrayContaining([firstExpiry, secondExpiry]),
+		);
+
+		// Rows written before the nullable column existed have no expiry and keep working.
+		expect(await mcpStatus(created.key)).toBe(200);
+		await track.db
+			.prepare("UPDATE agent_key SET expires_at = NULL WHERE id = ?")
+			.bind(created.agent.keys[0]?.id)
+			.run();
+		expect(await mcpStatus(created.key)).toBe(200);
+
+		await track.db
+			.prepare("UPDATE agent_key SET expires_at = ? WHERE id = ?")
+			.bind(Date.now() - 1000, second.key.id)
+			.run();
+		const expired = await mcpResponse(second.secret);
+		expect(expired.status).toBe(401);
+		expect(await expired.text()).toContain("Agent key expired");
+
+		// A stored value outside the representable Date range is expired too, never live.
+		await track.db
+			.prepare("UPDATE agent_key SET expires_at = ? WHERE id = ?")
+			.bind(Number.MAX_SAFE_INTEGER, second.key.id)
+			.run();
+		const invalid = await mcpResponse(second.secret);
+		expect(invalid.status).toBe(401);
+		expect(await invalid.text()).toContain("Agent key expired");
 	});
 
 	it("keeps an agent to the workspace its key was made for", async () => {

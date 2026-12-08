@@ -1,4 +1,4 @@
-import { and, type Column, inArray, isNull, lt, type SQL, sql } from "drizzle-orm";
+import { and, type Column, eq, inArray, isNull, lt, type SQL, sql } from "drizzle-orm";
 import type { Database } from "./index";
 import { schema } from "./index";
 
@@ -53,10 +53,43 @@ export async function pruneExpired(db: Database): Promise<void> {
 	await pruneOlder(db, schema.oauthAccessToken, schema.oauthAccessToken.expiresAt, now);
 	await pruneOlder(db, schema.oauthClientAssertion, schema.oauthClientAssertion.expiresAt, now);
 	await pruneOlder(db, schema.invitation, schema.invitation.expiresAt, now);
+	await pruneExternalMcpAudit(db, now);
 	await pruneClients(db, now);
 }
 
 const DAY = 24 * 60 * 60 * 1000;
+const EXTERNAL_AUDIT_DAYS = 30;
+const STUCK_STARTED_MINUTES = 5;
+
+/** External MCP audit is abuse evidence, not content. Thirty days is enough to investigate a grant. */
+async function pruneExternalMcpAudit(db: Database, now: Date) {
+	// A row still 'started' after a few minutes belongs to a Worker that died mid-call: close it
+	// as an error rather than let it read as a dispatch still running until the thirty-day prune.
+	const stuckBefore = now.getTime() - STUCK_STARTED_MINUTES * 60 * 1000;
+	await db
+		.update(schema.externalMcpAudit)
+		.set({ outcome: "error", finishedAt: now.getTime() })
+		.where(
+			and(
+				eq(schema.externalMcpAudit.outcome, "started"),
+				lt(schema.externalMcpAudit.createdAt, stuckBefore),
+			),
+		)
+		.run();
+	const before = now.getTime() - EXTERNAL_AUDIT_DAYS * DAY;
+	for (;;) {
+		const expired = db
+			.select({ id: schema.externalMcpAudit.id })
+			.from(schema.externalMcpAudit)
+			.where(lt(schema.externalMcpAudit.createdAt, before))
+			.limit(BATCH);
+		const { meta } = await db
+			.delete(schema.externalMcpAudit)
+			.where(inArray(schema.externalMcpAudit.id, expired))
+			.run();
+		if (meta.changes < BATCH) return;
+	}
+}
 
 /**
  * Anyone can register an OAuth client (dynamic registration), and most never get past the consent

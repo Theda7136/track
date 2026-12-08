@@ -4,6 +4,14 @@ declare namespace Cloudflare {
 	interface Env {
 		/** Public URL of the app. Inferred from the request when unset. */
 		BETTER_AUTH_URL?: string;
+		/** Approved exact HTTPS Client ID Metadata Document URLs. */
+		MCP_CIMD_CLIENT_IDS?: string;
+		/** Set to "1" to advertise the configured pilot to MCP clients. */
+		MCP_CIMD_ADVERTISE?: string;
+		/** Private, address-pinning HTTPS transport for client metadata. */
+		MCP_CIMD_TRANSPORT?: Fetcher;
+		/** Set to "1" only on staging to serve the read-only external MCP façade. */
+		EXTERNAL_MCP?: string;
 		GITHUB_CLIENT_ID?: string;
 		GITHUB_CLIENT_SECRET?: string;
 		/** Gateweave ID's issuer URL. Unset, machine tokens are off. */
@@ -22,6 +30,18 @@ declare namespace Cloudflare {
 		 * onboarded to Cloudflare Email Sending. Email is off when unset.
 		 */
 		EMAIL_FROM?: string;
+		/**
+		 * The deployment's mode: `cloud` on track.gateweave.com, `staging` on the staging Worker,
+		 * `local` in tests and local development that is not the dev server. Anything else,
+		 * including unset, is production as far as Turnstile's test keys are concerned.
+		 */
+		GATEWEAVE_ENVIRONMENT?: string;
+		/** Staging-only exact issue mapping; absent keeps the pilot off. */
+		TRACK_FLOWS_PILOT?: string;
+		/** Staging-only producer registry. */
+		TRACK_FLOWS_TIMELINE_SOURCES?: string;
+		TRACK_FLOWS_GROWTH_CLIENT_ID?: string;
+		GROWTH_FLOWS_REVIEW?: Fetcher;
 		/**
 		 * Turnstile's site key and secret key, which turn on teams' public request forms. Without
 		 * both, no form takes requests.
@@ -83,6 +103,12 @@ declare namespace Cloudflare {
 		 * still allowed, with a warning. See docs/self-hosting.md.
 		 */
 		CONNECT_ORIGINS?: string;
+		/**
+		 * Seals webhook signing secrets in each workspace's database. Base64, at least 32 bytes.
+		 * The key it replaces can stay as SECRETS_KEY_PREVIOUS until rows are sealed again.
+		 */
+		SECRETS_KEY?: string;
+		SECRETS_KEY_PREVIOUS?: string;
 		/** "1" on the public demo deployment only (the `demo` environment in wrangler.jsonc). */
 		TRACK_DEMO?: string;
 	}

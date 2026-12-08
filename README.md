@@ -136,6 +136,11 @@ The seed prints the sample accounts to sign in with. You can also sign up with a
 password and create a workspace from scratch. To enable "Sign in with GitHub", uncomment and
 fill in `GITHUB_CLIENT_ID` and `GITHUB_CLIENT_SECRET` in `.dev.vars`.
 
+## Automate work
+
+Preview a built-in issue rule or file issues from external workflows with the
+[automation guide and n8n, Zapier and Make templates](docs/automation.md).
+
 ## Connect an AI agent
 
 Track is an [MCP](https://modelcontextprotocol.io) server. An agent connects to `/mcp`, sends you
@@ -225,6 +230,12 @@ wrangler.jsonc         The Worker's Cloudflare configuration, at the root for th
 Read [docs/architecture.md](docs/architecture.md) for how sync, auth and storage fit together,
 [docs/roadmap.md](docs/roadmap.md) for what comes next, and [CHANGELOG.md](CHANGELOG.md) for what
 each release changed.
+
+## Sponsors
+
+[![Gateweave sponsors](https://gateweave.com/sponsors.svg)](https://gateweave.com/sponsors)
+
+Support Gateweave through the [xgame92 GitHub Sponsors profile](https://github.com/sponsors/xgame92); public sponsors are listed on [Gateweave's sponsors page](https://gateweave.com/sponsors).
 
 ## Contributing
 

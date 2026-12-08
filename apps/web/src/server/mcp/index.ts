@@ -2,9 +2,9 @@ import type { MutationInput } from "@gateweave/track-protocol";
 import { uuidv7 } from "@gateweave/track-sync-client";
 import type { IssueQuery } from "@gateweave/track-sync-server";
 import { createMcpHandler } from "@modelcontextprotocol/server";
-import { createDpopReplayStore } from "better-auth/oauth2";
+import { createDpopReplayStore, DPOP_SIGNING_ALGORITHMS } from "better-auth/oauth2";
 import type { JWTPayload } from "jose";
-import { db, getAuth, idIssuer, mcpResource } from "../auth";
+import { db, externalMcpResource, getAuth, idIssuer, mcpResource } from "../auth";
 import { findAgentByKey, isAgentKey } from "../auth/agents";
 import { MCP_SCOPE } from "../auth/config";
 import { hasConsent } from "../auth/grants";
@@ -21,6 +21,7 @@ import {
 	verifyMachineToken,
 } from "./machine";
 import { protectResource } from "./protect";
+import { agentRunGroup } from "./run-group";
 import {
 	createTrackServer,
 	type TrackAccess,
@@ -30,6 +31,29 @@ import {
 
 const MCP_PATH = "/mcp";
 const MACHINE_REQUEST_BYTES = 1024 * 1024;
+
+/** Metadata for the operator MCP endpoint, scoped so clients do not copy the external scope here. */
+export function mcpProtectedMetadata(request: Request): Response | null {
+	// Without the second resource, Better Auth's generated document already has exactly this scope.
+	if (!mcpResource || !externalMcpResource) return null;
+	const url = new URL(request.url);
+	if (
+		![
+			"/.well-known/oauth-protected-resource",
+			"/.well-known/oauth-protected-resource/mcp",
+		].includes(url.pathname)
+	)
+		return null;
+	const issuer = new URL(mcpResource).origin;
+	return Response.json({
+		resource: mcpResource,
+		authorization_servers: [`${issuer}/api/auth`],
+		bearer_methods_supported: ["header"],
+		dpop_signing_alg_values_supported: [...DPOP_SIGNING_ALGORITHMS],
+		dpop_bound_access_tokens_required: false,
+		scopes_supported: [MCP_SCOPE],
+	});
+}
 
 export function isMcpRequest(url: URL): boolean {
 	return url.pathname === MCP_PATH;
@@ -71,7 +95,7 @@ function protect(resource: string) {
 		if (typeof userId !== "string" || !authInfo?.clientId) {
 			throw new Error("MCP request without verified credentials");
 		}
-		const { workspaceId, slug, keyId } = authInfo.extra ?? {};
+		const { workspaceId, slug, keyId, undoGroup } = authInfo.extra ?? {};
 		const only =
 			typeof workspaceId === "string" && typeof slug === "string" ? { workspaceId, slug } : null;
 		// What an upload address is later checked against: the agent's key, or the one approval the
@@ -90,23 +114,38 @@ function protect(resource: string) {
 				credentialExpires: typeof expires === "number" ? expires : 0,
 			};
 		};
-		return createTrackServer(accessFor(userId, authInfo.clientId, origin, only, asker));
+		return createTrackServer(
+			accessFor(
+				userId,
+				authInfo.clientId,
+				origin,
+				only,
+				asker,
+				typeof undoGroup === "string" ? undoGroup : undefined,
+			),
+		);
 	});
 
 	const serveAgent = async (request: Request, key: string) => {
-		const agent = await findAgentByKey(db, key);
-		if (!agent) {
+		const lookup = await findAgentByKey(db, key);
+		if (lookup.status !== "live") {
 			// No resource metadata: an agent key is not something OAuth can replace.
+			const expired = lookup.status === "expired";
+			const message = expired ? "Agent key expired" : "Invalid agent key";
+			const description = expired
+				? "The agent key expired"
+				: "The agent key was revoked, or its agent deleted";
 			return Response.json(
-				{ jsonrpc: "2.0", error: { code: -32000, message: "Invalid agent key" }, id: null },
+				{ jsonrpc: "2.0", error: { code: -32000, message }, id: null },
 				{
 					status: 401,
 					headers: {
-						"WWW-Authenticate": `Bearer error="invalid_token", error_description="The agent key was revoked, or its agent deleted"`,
+						"WWW-Authenticate": `Bearer error="invalid_token", error_description="${description}"`,
 					},
 				},
 			);
 		}
+		const { agent } = lookup;
 		return mcpHandler.fetch(request, {
 			authInfo: {
 				token: key,
@@ -119,6 +158,7 @@ function protect(resource: string) {
 					workspaceId: agent.workspaceId,
 					slug: agent.slug,
 					keyId: agent.keyId,
+					undoGroup: await agentRunGroup(request, agent),
 				},
 			},
 		});
@@ -243,12 +283,13 @@ function bearerToken(request: Request): string | null {
  * What a caller reaches: every workspace the user is in, or, for an agent's key, the one
  * workspace the key was made for.
  */
-function accessFor(
+export function accessFor(
 	userId: string,
 	oauthClientId: string,
 	origin: string,
 	only: { workspaceId: string; slug: string } | null,
 	asker: () => Promise<UploadAsker>,
+	undoGroup?: string,
 ): TrackAccess {
 	// Field-level conflict detection treats a client's own writes as never conflicting, so each
 	// OAuth client gets one stable id. Mutation ids stay unique per call.
@@ -289,7 +330,7 @@ function accessFor(
 				submitPosition: (input) => stub.submitPosition(membership.profile, input),
 				getPanel: (input) => stub.getPanel(membership.profile, input),
 				mutate: (mutation: MutationInput) =>
-					stub.mutate(membership.profile, clientId, uuidv7(), mutation),
+					stub.mutate(membership.profile, clientId, uuidv7(), mutation, undoGroup),
 			};
 			return access;
 		},
