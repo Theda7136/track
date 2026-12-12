@@ -199,6 +199,8 @@ describe("following a team's intake", () => {
 			db.run(sql`alter table comments drop column idempotency_fingerprint`);
 			db.run(sql`drop table flows_transitions`);
 			db.run(sql`drop table flows_release_links`);
+			db.run(sql`drop table hold_state`);
+			db.run(sql`drop table holds`);
 			db.run(sql`delete from __drizzle_migrations where created_at >= ${followed.when}`);
 			await migrate(db, migrations);
 		});
