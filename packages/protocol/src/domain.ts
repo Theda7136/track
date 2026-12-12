@@ -590,6 +590,8 @@ export interface IssueTemplate {
 	updatedAt: number;
 }
 
+export const MAX_APPROVAL_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+
 /**
  * Active holds a workspace carries at most. The cap is the consumer contract's as much as the
  * workspace's: evidence validation accepts no more, so the state must never outgrow it — one

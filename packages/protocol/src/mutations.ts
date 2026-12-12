@@ -293,6 +293,24 @@ export const mutationSchema = z.discriminatedUnion("name", [
 			reply: z.object({ id, body: commentBody }).optional(),
 		}),
 	}),
+	// Only a human owner or admin approves: an agent never holds this authority, whatever
+	// workspace role it carries. The approval names the exact issue version its approver saw;
+	// the server refuses any other, inside the same transaction as the write.
+	z.object({
+		name: z.literal("issue.approve"),
+		args: z.object({
+			id,
+			issueId: id,
+			issueVersion: z.number().int().positive(),
+			lane: z.string().min(1).max(128),
+			bindingId: z.string().min(1).max(128),
+			expiresAt: z.number().int().positive(),
+		}),
+	}),
+	z.object({
+		name: z.literal("issue.revokeApproval"),
+		args: z.object({ id }),
+	}),
 	// Hold state starts unknown after migration: one deliberate human initialization,
 	// reconciled against existing sources, writes the first snapshot atomically — empty
 	// or with the observed active entries. Unknown is not empty, and the read says so.

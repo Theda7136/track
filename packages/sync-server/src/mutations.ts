@@ -29,6 +29,7 @@ import {
 } from "@gateweave/track-protocol";
 import { and, eq, isNull, ne, or, sql } from "drizzle-orm";
 import { type ActivityRecording, recordActivity } from "./activity";
+import { approveIssue, revokeApproval } from "./approvals";
 import { syncArchive } from "./archive";
 import { auditMutation } from "./audit";
 import { automationsDueNow } from "./automations";
@@ -237,6 +238,16 @@ export function applyMutation(
 			break;
 		case "issue.decline":
 			declineIssue(db, changes, actor, mutation.args);
+			break;
+		case "issue.approve":
+		case "issue.revokeApproval":
+			requirePerson(actor, "Only people hold approval authority");
+			requireAdmin(actor, "Only owners and admins hold approval authority");
+			if (actor.clientId.startsWith("mcp:")) {
+				throw new MutationRejected("forbidden", "Manage approvals in the browser");
+			}
+			if (mutation.name === "issue.approve") approveIssue(db, now, actor, mutation.args);
+			else revokeApproval(db, now, actor, mutation.args);
 			break;
 		case "holds.initialize":
 		case "holds.set":

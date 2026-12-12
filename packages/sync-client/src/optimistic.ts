@@ -200,10 +200,12 @@ export function applyOptimistic(draft: Draft, pending: PendingMutation, userId: 
 			archive(draft, issue, now);
 			return;
 		}
+		case "issue.approve":
+		case "issue.revokeApproval":
 		case "holds.initialize":
 		case "holds.set":
 		case "holds.clear":
-			// Holds live inside the workspace object only: nothing of them replicates,
+			// Approvals and holds live inside the workspace object only: nothing of them replicates,
 			// so there is nothing to predict. The server's acceptance or rejection stands alone.
 			return;
 		case "issue.accept": {
