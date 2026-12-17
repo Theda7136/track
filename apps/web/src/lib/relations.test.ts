@@ -37,7 +37,11 @@ function issue(overrides: Partial<Issue>): Issue {
 	};
 }
 
-function relation(type: IssueRelation["type"], issueId: string, relatedIssueId: string): IssueRelation {
+function relation(
+	type: IssueRelation["type"],
+	issueId: string,
+	relatedIssueId: string,
+): IssueRelation {
 	return {
 		id: `${type}:${issueId}:${relatedIssueId}`,
 		type,
