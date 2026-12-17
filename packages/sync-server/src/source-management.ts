@@ -14,10 +14,10 @@ import {
 	UNFINISHED_RUN_STATES,
 	WORKSPACE_RESTORE_SIGNAL_BYTES,
 } from "@gateweave/track-protocol";
-import { and, count, eq, sql } from "drizzle-orm";
+import { and, count, eq, isNull, sql } from "drizzle-orm";
 import { z } from "zod";
 import { recordAudit } from "./audit";
-import { auditEvents, issues, meta, signals, sources, teams } from "./db/schema";
+import { auditEvents, feedbackGrants, issues, meta, signals, sources, teams } from "./db/schema";
 import { ChangeSet } from "./log";
 import { MutationRejected } from "./rejected";
 import { activeMember, type Db, toSignal, toSource } from "./state";
@@ -129,7 +129,10 @@ const gatewayCreate = z.strictObject({
 
 export type SourceAdminAction =
 	| z.input<typeof gatewayCreate>
-	| Extract<SourceAction, { kind: "create" | "update" | "assign" | "pause" }>
+	| Extract<
+			SourceAction,
+			{ kind: "create" | "update" | "assign" | "pause" | "grantFeedback" | "revokeFeedback" }
+	  >
 	| z.infer<typeof internalAction>;
 
 function requireTeam(db: Db, teamId: string) {
@@ -193,7 +196,37 @@ export function manageSource(db: Db, memberId: string, command: SourceAdminActio
 		throw new MutationRejected("not_found", "Source not found");
 	}
 	let source = toSource(row);
+	let feedbackGeneration: string | undefined;
 	switch (action.kind) {
+		case "grantFeedback": {
+			requireTeam(db, action.input.teamId);
+			// Replacing or retargeting revokes the old immutable generation and grants a new one in
+			// the same write. The partial unique index makes one active grant per source fail closed.
+			db.update(feedbackGrants)
+				.set({ revokedAt: now })
+				.where(and(eq(feedbackGrants.sourceId, row.id), isNull(feedbackGrants.revokedAt)))
+				.run();
+			feedbackGeneration = crypto.randomUUID();
+			db.insert(feedbackGrants)
+				.values({
+					generation: feedbackGeneration,
+					sourceId: row.id,
+					teamId: action.input.teamId,
+					title: action.input.title,
+					createdAt: now,
+					revokedAt: null,
+				})
+				.run();
+			audit(source, "source.updated");
+			break;
+		}
+		case "revokeFeedback":
+			db.update(feedbackGrants)
+				.set({ revokedAt: now })
+				.where(and(eq(feedbackGrants.sourceId, row.id), isNull(feedbackGrants.revokedAt)))
+				.run();
+			audit(source, "source.updated");
+			break;
 		case "pause":
 		case "assign":
 		case "update": {
@@ -272,7 +305,10 @@ export function manageSource(db: Db, memberId: string, command: SourceAdminActio
 		default:
 			throw new MutationRejected("invalid", "This action needs the settings gateway");
 	}
-	return { ...changes.result(), source };
+	return {
+		...changes.result(),
+		source: { ...source, ...(feedbackGeneration && { feedbackGeneration }) },
+	};
 }
 
 /** The gateway has derived the destination ids. Check every row against this workspace. */
@@ -509,6 +545,12 @@ function deleteSource(db: Db, changes: ChangeSet, sourceId: string) {
 			.run();
 	db.delete(meta)
 		.where(eq(meta.key, restoreGeneration + sourceId))
+		.run();
+	// A restored import can receive the same deterministic source id, but it is a fresh ordinary
+	// source. Fence the removed source's feedback authority while receipts stay independent rows.
+	db.update(feedbackGrants)
+		.set({ revokedAt: changes.now })
+		.where(and(eq(feedbackGrants.sourceId, sourceId), isNull(feedbackGrants.revokedAt)))
 		.run();
 	db.delete(sources).where(eq(sources.id, sourceId)).run();
 	changes.delete("source", sourceId);

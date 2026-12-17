@@ -84,6 +84,153 @@ const inboxUpdate = (
 	patch: { read?: boolean; archived?: boolean; snoozedUntil?: number | null },
 ) => ({ name: "inbox.update", args: { items, patch } }) satisfies MutationInput;
 
+describe("public change feed", () => {
+	it("bootstraps an empty workspace at zero and resumes without another reset", async () => {
+		const workspace = freshWorkspace();
+		expect(await workspace.changes()).toEqual({
+			cursor: 0,
+			reset: true,
+			changes: [],
+			hasMore: false,
+		});
+		expect(await workspace.changes(0)).toEqual({
+			cursor: 0,
+			reset: false,
+			changes: [],
+			hasMore: false,
+		});
+	});
+
+	it("requires a full read instead of returning a partial page after a purge", async () => {
+		const { workspace, as } = await workspaceWithTeam();
+		const start = await workspace.changes();
+		await as(owner, createIssue());
+		const visible = await workspace.changes(start.cursor);
+		expect(visible.changes).toContainEqual(expect.objectContaining({ key: "ENG-1" }));
+		// Simulate a retained revision whose parent row is no longer available.
+		const version = visible.cursor + 1;
+		await runInDurableObject(workspace, async (_, state) => {
+			const db = drizzle(state.storage, { schema });
+			db.insert(schema.oplog)
+				.values({ version, entity: "issue", entityId: "purged", op: "delete", at: Date.now() })
+				.run();
+		});
+		expect(await workspace.changes(start.cursor)).toEqual({
+			cursor: version,
+			reset: true,
+			changes: [],
+			hasMore: false,
+		});
+		expect(await workspace.changes(version)).toEqual({
+			cursor: version,
+			reset: false,
+			changes: [],
+			hasMore: false,
+		});
+	});
+
+	it("identifies a removed comment without replaying its body", async () => {
+		const { workspace, as } = await workspaceWithTeam();
+		await as(owner, createIssue());
+		await as(owner, comment("gone", "sensitive draft"));
+		const start = await workspace.changes();
+		await as(owner, { name: "comment.delete", args: { id: "gone" } });
+		const page = await workspace.changes(start.cursor);
+		expect(page.changes).toContainEqual(
+			expect.objectContaining({ kind: "refresh", key: "ENG-1", commentId: "gone" }),
+		);
+		expect(JSON.stringify(page)).not.toContain("sensitive draft");
+	});
+
+	it("advances over private rows and resumes at each visible revision", async () => {
+		const { workspace, as } = await workspaceWithTeam();
+		await as(owner, createIssue());
+		const bootstrap = await workspace.changes();
+		expect(bootstrap).toMatchObject({ reset: true, changes: [] });
+		const { version } = await as(alice, {
+			name: "issue.subscribe",
+			args: { issueId: ISSUE_ID, subscribed: true },
+		});
+		expect(await workspace.changes(bootstrap.cursor)).toEqual({
+			cursor: version,
+			reset: false,
+			hasMore: false,
+			changes: [],
+		});
+		await as(
+			bob,
+			comment("c1", "[Bob -> Alice] update\n[@Alice](mention:user-alice) confidential detail"),
+		);
+		const before = await workspace.changes(version);
+		const original = before.changes.find((row) => row.kind === "comment");
+		expect(original).toMatchObject({
+			key: "ENG-1",
+			actorId: bob.id,
+			commentId: "c1",
+			header: "[Bob -> Alice] update",
+			bodyHash: expect.stringMatching(/^[0-9a-f]{64}$/),
+			mentions: [alice.id],
+		});
+		expect(JSON.stringify(before)).not.toContain("confidential detail");
+		await as(bob, { name: "comment.update", args: { id: "c1", body: "Edited" } });
+		await update(workspace, as, owner, { status: "in_progress", assigneeId: alice.id });
+		const all = await workspace.changes(before.cursor);
+		const changed = all.changes.find((row) => row.kind === "comment");
+		expect(changed).toMatchObject({ actorId: bob.id, commentId: "c1", header: null, mentions: [] });
+		if (original?.kind !== "comment" || changed?.kind !== "comment")
+			throw new Error("Missing comment");
+		expect(changed.bodyHash).not.toBe(original.bodyHash);
+		expect(all.changes).toContainEqual(
+			expect.objectContaining({
+				kind: "issue",
+				status: "in_progress",
+				assigneeId: alice.id,
+				actorId: owner.id,
+			}),
+		);
+		const first = await workspace.changes(before.cursor, 1);
+		expect(first.hasMore).toBe(true);
+		const rest = await workspace.changes(first.cursor);
+		expect([...first.changes, ...rest.changes]).toEqual(all.changes);
+		expect(await workspace.changes(rest.cursor)).toEqual({
+			cursor: all.cursor,
+			changes: [],
+			reset: false,
+			hasMore: false,
+		});
+	});
+
+	it("refreshes archived children and resets out-of-range cursors", async () => {
+		const { workspace, as } = await workspaceWithTeam();
+		await as(owner, createIssue());
+		await as(owner, comment("a1", "hidden after archive"));
+		await update(workspace, as, owner, { status: "done" });
+		const before = await workspace.changes();
+		await as(owner, { name: "issue.archive", args: { id: ISSUE_ID, archived: true } });
+		const page = await workspace.changes(before.cursor);
+		expect(page.changes).toContainEqual(expect.objectContaining({ kind: "refresh", key: "ENG-1" }));
+		expect(JSON.stringify(page)).not.toContain("hidden after archive");
+		expect(await workspace.changes(page.cursor + 1)).toMatchObject({
+			reset: true,
+			changes: [],
+			cursor: page.cursor,
+		});
+		await runInDurableObject(workspace, async (_, state) => {
+			const db = drizzle(state.storage, { schema });
+			db.insert(schema.meta)
+				.values({ key: "oplog_floor", value: String(before.cursor) })
+				.onConflictDoUpdate({ target: schema.meta.key, set: { value: String(before.cursor) } })
+				.run();
+		});
+		expect(await workspace.changes(before.cursor - 1)).toMatchObject({
+			reset: true,
+			changes: [],
+			cursor: page.cursor,
+		});
+		expect(await workspace.changes(before.cursor)).toEqual(page);
+	});
+});
+
 describe("private rows", () => {
 	it("sends a member's subscription to them alone, and keeps everyone's deltas continuous", async () => {
 		const { workspace, as } = await workspaceWithTeam();
@@ -220,7 +367,16 @@ describe("subscriptions", () => {
 		await as(owner, createIssue({ assigneeId: triage.id }));
 		expect(await subscriptionOf(workspace, triage)).toBeUndefined();
 
+		const start = await workspace.changes();
 		await update(workspace, as, triage, { status: "done" });
+		expect((await workspace.changes(start.cursor)).changes).toContainEqual(
+			expect.objectContaining({
+				kind: "proposal",
+				actorId: triage.id,
+				status: "open",
+				key: "ENG-1",
+			}),
+		);
 		const [proposal] = (await workspace.snapshot(owner)).proposals;
 		expect(await itemOf(workspace, owner)).toMatchObject({
 			event: {
@@ -587,8 +743,26 @@ describe("workspaces from before the inbox", () => {
 			db.run(sql`drop table work_run_requests`);
 			db.run(sql`drop table signals`);
 			db.run(sql`drop table sources`);
+			db.run(sql`drop table agent_issue_edits`);
 			db.run(sql`drop table rule_logs`);
 			db.run(sql`drop table rules`);
+			db.run(sql`alter table activities drop column undo`);
+			db.run(sql`alter table webhooks drop column secret_start`);
+			db.run(sql`drop index teams_intake_form_key_hash_idx`);
+			db.run(sql`drop index teams_intake_email_key_hash_idx`);
+			db.run(sql`alter table teams drop column intake_form_key_hash`);
+			db.run(sql`alter table teams drop column intake_email_key_hash`);
+			db.run(sql`drop table feedback_receipts`);
+			db.run(sql`drop table feedback_grants`);
+			db.run(sql`drop table outbound_excluded_issues`);
+			db.run(sql`drop index comments_routed_idx`);
+			db.run(sql`alter table comments drop column routing`);
+			db.run(sql`alter table comments drop column idempotency_fingerprint`);
+			db.run(sql`drop table flows_transitions`);
+			db.run(sql`drop table flows_release_links`);
+			db.run(sql`drop table issue_approvals`);
+			db.run(sql`drop table hold_state`);
+			db.run(sql`drop table holds`);
 			db.run(sql`delete from __drizzle_migrations where created_at >= ${inbox.when}`);
 			await migrate(db, migrations);
 		});

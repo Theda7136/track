@@ -1,4 +1,6 @@
 export type { BackupRow } from "./backup";
+export type { ChangePage } from "./changes";
+export type { FlowsTimeline } from "./flows-timeline";
 export type { GitHubDelivery } from "./github";
 export type { IntakeRequest, IntakeTarget } from "./intake";
 export type { RetentionPolicy } from "./log";
@@ -15,6 +17,7 @@ export {
 export type { RequesterNotice } from "./requesters";
 export type { SourceEventResult } from "./source-events";
 export type { MemberProfile } from "./state";
+export type { WaitingPage } from "./waiting";
 export type { WebhookList, WorkspaceLink } from "./webhooks";
 export {
 	type GitHubDeliveryResult,

@@ -26,6 +26,7 @@ function issue(overrides: Partial<Issue>): Issue {
 		updatedAt: 0,
 		archivedAt: null,
 		intake: false,
+		outboundExcluded: false,
 		...overrides,
 	};
 }
@@ -49,8 +50,8 @@ const team: Team = {
 	cycles: null,
 	archiveAfterMonths: null,
 	closeAfterMonths: null,
-	intakeFormKey: null,
-	intakeEmailKey: null,
+	intakeForm: false,
+	intakeEmail: false,
 	intakeFollowers: [],
 	createdAt: 0,
 	updatedAt: 0,

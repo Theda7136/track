@@ -8,6 +8,7 @@ import { jwt, organization } from "better-auth/plugins";
 import { tanstackStartCookies } from "better-auth/tanstack-start";
 import { and, count, eq, gt } from "drizzle-orm";
 import { z } from "zod";
+import { invitationLink } from "../../lib/invitation-link";
 import { slugProblem } from "../../lib/slug";
 import type { Database } from "../db";
 import { schema } from "../db";
@@ -26,10 +27,14 @@ import {
 	SIGN_UP_CLOSED,
 } from "./deployment";
 import { EndedSessions } from "./ended-sessions";
+import { externalWorkspaceConsent } from "./external-consent";
 import { findConsentId } from "./grants";
 import { machineClients } from "./machine-clients";
+import { type ClientMetadataConfig, trackClientDiscovery } from "./mcp-client-metadata";
 import { type OidcProvider, oidcDatabaseHooks, oidcSignIn } from "./oidc-sign-in";
 import { passwordTries, tellOfSpentTries } from "./password-tries";
+import { passwordResetLink } from "./reset-link";
+import { EXTERNAL_MCP_SCOPE, MCP_SCOPE } from "./scopes";
 import { sessionOf } from "./session-of";
 
 export interface AuthConfig {
@@ -49,6 +54,9 @@ export interface AuthConfig {
 	 * tokens bound to this URL. It must be canonical, so it needs a pinned `baseURL`.
 	 */
 	mcpResource?: string | undefined;
+	/** URL of the read-only external MCP façade, when this deployment enables it. */
+	externalMcpResource?: string | undefined;
+	mcpClientMetadata?: ClientMetadataConfig | undefined;
 	/** Called after any change to who belongs to a workspace, or with which role. */
 	onMembershipChange?: (workspaceId: string, userId: string) => Promise<void>;
 	/**
@@ -90,6 +98,278 @@ export interface AuthConfig {
 	allowPasswordTry?: ((userId: string) => Promise<boolean>) | undefined;
 	/** Whether this person may be emailed about those tries running out. Never without it. */
 	allowSpentTriesEmail?: ((userId: string) => Promise<boolean>) | undefined;
+}
+
+export { EXTERNAL_MCP_SCOPE, MCP_SCOPE } from "./scopes";
+
+const OPERATOR_GRANT_SCOPES = ["openid", "profile", "email", "offline_access", MCP_SCOPE];
+
+const EXTERNAL_GRANT_SCOPES = new Set([
+	"openid",
+	"profile",
+	"email",
+	"offline_access",
+	EXTERNAL_MCP_SCOPE,
+]);
+
+/** External read access is never one scope among operator scopes: the consent must mean exactly one thing. */
+function refuseMixedExternalScopes(scopes: readonly string[]) {
+	if (!scopes.includes(EXTERNAL_MCP_SCOPE)) return;
+	if (scopes.some((scope) => !EXTERNAL_GRANT_SCOPES.has(scope))) {
+		throw new APIError("BAD_REQUEST", {
+			message: "External read access cannot be combined with operator access",
+		});
+	}
+}
+
+function scopeList(scope: unknown): string[] {
+	return typeof scope === "string" ? scope.split(" ").filter(Boolean) : [];
+}
+
+function optionalResourceList(resource: unknown): string[] | undefined {
+	if (typeof resource === "string") return resource ? [resource] : undefined;
+	if (!Array.isArray(resource)) return undefined;
+	const resources = resource.filter(
+		(each): each is string => typeof each === "string" && each.length > 0,
+	);
+	return resources.length > 0 ? resources : undefined;
+}
+
+function resourceList(resource: unknown): string[] {
+	return optionalResourceList(resource) ?? [];
+}
+
+function hasOnlyExternalResource(resources: readonly string[], externalResource: string): boolean {
+	return resources.length === 1 && resources[0] === externalResource;
+}
+
+/**
+ * The external scope is meaningful only at the external audience. Without this, a no-resource
+ * grant looks operator-shaped on consent and still carries user identity through OpenID.
+ */
+export function refuseExternalScopeOutsideResource(
+	scopes: readonly string[],
+	resources: readonly string[],
+	externalResource: string | undefined,
+) {
+	if (!externalResource || !scopes.includes(EXTERNAL_MCP_SCOPE)) return;
+	if (hasOnlyExternalResource(resources, externalResource)) return;
+	throw new APIError("BAD_REQUEST", {
+		error: "invalid_target",
+		error_description: "External read access requires the external MCP resource",
+		message: "External read access requires the external MCP resource",
+	});
+}
+
+async function oauthTokenHash(token: string): Promise<string> {
+	const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(token));
+	let binary = "";
+	for (const byte of new Uint8Array(digest)) binary += String.fromCharCode(byte);
+	return btoa(binary).replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
+}
+
+const authorizationCodeValue = z.object({
+	query: z
+		.object({
+			scope: z.string().optional(),
+			resource: z.union([z.string(), z.array(z.string()).min(1)]).optional(),
+		})
+		.passthrough(),
+	resource: z.array(z.string()).optional(),
+});
+
+/** Form parsing keeps only the last repeated key, so read the clone the endpoint keeps. */
+async function requestResourceValues(
+	request: Request | undefined,
+	body: Record<string, unknown>,
+): Promise<string[] | undefined> {
+	const type = request?.headers.get("content-type")?.toLowerCase() ?? "";
+	if (request && type.includes("application/x-www-form-urlencoded")) {
+		try {
+			const values = new URLSearchParams(await request.clone().text())
+				.getAll("resource")
+				.filter((value) => value.length > 0);
+			if (values.length > 0) return values;
+		} catch {
+			// A direct API call has no cloned body; its parsed object is all there is.
+		}
+	}
+	return optionalResourceList(body.resource);
+}
+
+function refuseSeveralResources(resources: readonly string[]) {
+	if (resources.length <= 1) return;
+	throw new APIError("BAD_REQUEST", {
+		error: "invalid_target",
+		error_description: "OAuth requests accept exactly one resource",
+		message: "OAuth requests accept exactly one resource",
+	});
+}
+
+/**
+ * Repeats the audience rule before Better Auth consumes or rotates a grant. The access-token
+ * claims extension is a second fence, but it never runs for a legacy grant with no audience.
+ */
+async function refuseInvalidExternalGrant(
+	db: Database,
+	body: Record<string, unknown> | undefined,
+	externalResource: string | undefined,
+	request: Request | undefined,
+) {
+	if (!externalResource || !body) return;
+	const requestResources = (await requestResourceValues(request, body)) ?? [];
+	refuseSeveralResources(requestResources);
+	if (body.grant_type === "refresh_token" && typeof body.refresh_token === "string") {
+		const stored = await db
+			.select({
+				userId: schema.oauthRefreshToken.userId,
+				referenceId: schema.oauthRefreshToken.referenceId,
+				scopes: schema.oauthRefreshToken.scopes,
+				resources: schema.oauthRefreshToken.resources,
+			})
+			.from(schema.oauthRefreshToken)
+			.where(eq(schema.oauthRefreshToken.token, await oauthTokenHash(body.refresh_token)))
+			.get();
+		if (!stored) {
+			console.info("external OAuth token hook found no refresh grant");
+			return;
+		}
+		const storedScopes = storedScopeList(stored.scopes) ?? [];
+		refuseExternalScopeOutsideResource(
+			body.scope === undefined ? storedScopes : scopeList(body.scope),
+			storedResourceList(stored.resources) ?? [],
+			externalResource,
+		);
+		if (
+			storedScopes.includes(EXTERNAL_MCP_SCOPE) &&
+			typeof stored.referenceId === "string" &&
+			stored.referenceId
+		) {
+			const membership = await db
+				.select({ id: schema.member.id })
+				.from(schema.member)
+				.where(
+					and(
+						eq(schema.member.organizationId, stored.referenceId),
+						eq(schema.member.userId, stored.userId),
+					),
+				)
+				.get();
+			if (!membership) {
+				throw new APIError("BAD_REQUEST", {
+					error: "invalid_grant",
+					error_description: "external workspace access is no longer granted",
+				});
+			}
+		}
+		return;
+	}
+	if (body.grant_type !== "authorization_code" || typeof body.code !== "string") return;
+	const verification = await db
+		.select({ value: schema.verification.value })
+		.from(schema.verification)
+		.where(eq(schema.verification.identifier, await oauthTokenHash(body.code)))
+		.get();
+	if (!verification) {
+		console.info("external OAuth token hook found no authorization code");
+		return;
+	}
+	try {
+		const parsed = authorizationCodeValue.safeParse(JSON.parse(verification.value));
+		if (!parsed.success) return;
+		const storedResources =
+			optionalResourceList(parsed.data.resource) ??
+			optionalResourceList(parsed.data.query.resource);
+		refuseExternalScopeOutsideResource(
+			scopeList(parsed.data.query.scope),
+			storedResources ?? [],
+			externalResource,
+		);
+	} catch (error) {
+		if (error instanceof APIError) throw error;
+	}
+}
+
+export async function mcpAccessTokenClaims({
+	db,
+	externalMcpResource,
+	user,
+	client,
+	scopes,
+	resources,
+	referenceId,
+}: {
+	db: Database;
+	externalMcpResource: string | undefined;
+	user: { id: string } | null | undefined;
+	client: { clientId: string };
+	scopes: string[];
+	resources: string[] | undefined;
+	referenceId: string | undefined;
+}): Promise<Record<string, string>> {
+	refuseExternalScopeOutsideResource(scopes, resources ?? [], externalMcpResource);
+	if (!user) return {};
+	// A token for the external façade must rest on its narrower approval. When
+	// it is multi-audience, this can make `/mcp` refuse it too: that fails closed.
+	const external =
+		externalMcpResource !== undefined && resources?.includes(externalMcpResource) === true;
+	const scope = external ? EXTERNAL_MCP_SCOPE : MCP_SCOPE;
+	if (!scopes.includes(scope)) return {};
+	if (external && !referenceId) {
+		throw new APIError("BAD_REQUEST", {
+			message: "External access requires an approved workspace",
+		});
+	}
+	const consentId = await findConsentId(
+		db,
+		user.id,
+		client.clientId,
+		scope,
+		external ? referenceId : undefined,
+	);
+	return consentId ? { consent_id: consentId } : {};
+}
+
+function storedJsonList(
+	value: unknown,
+	plainList: (value: string) => string[],
+): string[] | undefined {
+	if (Array.isArray(value)) {
+		return value.filter((entry): entry is string => typeof entry === "string" && entry.length > 0);
+	}
+	if (typeof value !== "string") return undefined;
+	try {
+		const parsed: unknown = JSON.parse(value);
+		if (parsed !== value) return storedJsonList(parsed, plainList);
+	} catch {
+		// Older rows can hold a plain value rather than JSON.
+	}
+	return plainList(value);
+}
+
+function storedScopeList(value: unknown): string[] | undefined {
+	return storedJsonList(value, scopeList);
+}
+
+function storedResourceList(value: unknown): string[] | undefined {
+	return storedJsonList(value, (resource) => (resource ? [resource] : []));
+}
+
+/**
+ * OAuth's default is what the client already may use at the operator audience. Registration
+ * stores the union of every linked resource, so the external-only scope always comes out.
+ */
+async function operatorDefaultScopes(db: Database, clientId: unknown): Promise<string[]> {
+	if (typeof clientId === "string" && clientId) {
+		const client = await db
+			.select({ scopes: schema.oauthClient.scopes })
+			.from(schema.oauthClient)
+			.where(eq(schema.oauthClient.clientId, clientId))
+			.get();
+		const stored = storedScopeList(client?.scopes);
+		if (stored) return stored.filter((scope) => scope !== EXTERNAL_MCP_SCOPE);
+	}
+	return OPERATOR_GRANT_SCOPES;
 }
 
 /**
@@ -178,7 +458,10 @@ export function createAuth(config: AuthConfig) {
 			revokeSessionsOnPasswordReset: true,
 			...(mailer && {
 				sendResetPassword: async ({ user, url }) => {
-					await mailer.send({ to: user.email, ...passwordResetEmail({ url }) });
+					await mailer.send({
+						to: user.email,
+						...passwordResetEmail({ url: passwordResetLink(url) }),
+					});
 				},
 			}),
 		},
@@ -242,6 +525,37 @@ export function createAuth(config: AuthConfig) {
 				if (ctx.request && config.onAudit) {
 					const replaced = await replacedFor(config.db, ctx.path, ctx.body);
 					if (replaced) replacedBy.set(ctx.request, replaced);
+				}
+				if (ctx.path === "/oauth2/token") {
+					await refuseInvalidExternalGrant(
+						config.db,
+						ctx.body as Record<string, unknown> | undefined,
+						config.externalMcpResource,
+						ctx.request,
+					);
+				}
+				if (ctx.path === "/oauth2/authorize") {
+					const input = (ctx.method === "POST" ? ctx.body : ctx.query) as
+						| Record<string, unknown>
+						| undefined;
+					if (input) {
+						const scopes = scopeList(input.scope);
+						const resources =
+							ctx.method === "POST"
+								? ((await requestResourceValues(ctx.request, input)) ?? [])
+								: resourceList(input.resource);
+						refuseSeveralResources(resources);
+						refuseMixedExternalScopes(scopes);
+						refuseExternalScopeOutsideResource(scopes, resources, config.externalMcpResource);
+						if (input.scope === undefined) {
+							const defaultScopes = await operatorDefaultScopes(config.db, input.client_id);
+							const withDefaultScope = { ...input, scope: defaultScopes.join(" ") };
+							return {
+								context:
+									ctx.method === "POST" ? { body: withDefaultScope } : { query: withDefaultScope },
+							};
+						}
+					}
 				}
 				if (ctx.path === "/update-user") return { context: { body: validRename(ctx.body) } };
 				if (ctx.path === "/sign-up/email") {
@@ -421,7 +735,7 @@ export function createAuth(config: AuthConfig) {
 							...invitationEmail({
 								inviter: { name: inviter.user.name, email: inviter.user.email },
 								workspace: organization.name,
-								url: new URL(`/invite/${encodeURIComponent(id)}`, origin).href,
+								url: invitationLink(origin, id),
 								expiresAt: new Date(invitation.expiresAt).getTime(),
 							}),
 						});
@@ -477,6 +791,9 @@ export function createAuth(config: AuthConfig) {
 				onAudit: config.onAudit,
 			}),
 			machineClients({ db: config.db }),
+			...(config.externalMcpResource
+				? [externalWorkspaceConsent({ db: config.db, secret: config.secret })]
+				: []),
 			deploymentPlugin({ db: config.db, providerName: config.oidc?.name }),
 			deleteAccount({
 				db: config.db,
@@ -491,25 +808,67 @@ export function createAuth(config: AuthConfig) {
 						jwt({ disableSettingJwtHeader: true }),
 						mcp({
 							resource: config.mcpResource,
+							...(config.externalMcpResource && {
+								resources: [
+									{
+										identifier: config.mcpResource,
+										allowedScopes: OPERATOR_GRANT_SCOPES,
+									},
+									{
+										identifier: config.externalMcpResource,
+										allowedScopes: ["openid", "offline_access", EXTERNAL_MCP_SCOPE],
+									},
+								],
+								resourceSeedMode: "merge" as const,
+								// Registration may link a client to both resources. Scope and resource policy still
+								// decide what the person actually lets that client do at each one.
+								clientRegistrationDefaultResources: [config.externalMcpResource],
+							}),
 							loginPage: "/login",
 							consentPage: "/oauth/consent",
-							scopes: ["openid", "profile", "email", "offline_access", MCP_SCOPE],
+							...(config.externalMcpResource && {
+								postLogin: {
+									page: "/oauth/workspace",
+									consentReferenceId: async ({ user, session, scopes }) => {
+										refuseMixedExternalScopes(scopes);
+										if (!scopes.includes(EXTERNAL_MCP_SCOPE)) return undefined;
+										const reference = await externalWorkspaceReference(config.db, user.id, session);
+										if (!reference) throw new Error("Choose a workspace for external access");
+										return reference;
+									},
+									shouldRedirect: async ({ user, session, scopes, isContinuation }) => {
+										refuseMixedExternalScopes(scopes);
+										if (!scopes.includes(EXTERNAL_MCP_SCOPE)) return false;
+										if (!isContinuation) return true;
+										return !(await externalWorkspaceReference(config.db, user.id, session));
+									},
+								},
+							}),
+							scopes: [
+								"openid",
+								"profile",
+								"email",
+								"offline_access",
+								MCP_SCOPE,
+								...(config.externalMcpResource ? [EXTERNAL_MCP_SCOPE] : []),
+							],
 							// The resource server checks the exact approval an access token was issued under,
 							// not just whatever approval the same client has now. Refresh tokens are deleted
 							// with a consent, so the consent found while issuing is the one the grant stands on.
 							extensions: [
+								{ clientDiscovery: trackClientDiscovery(config.mcpClientMetadata) },
 								{
 									claims: {
-										accessToken: async ({ user, client, scopes }) => {
-											if (!user || !scopes.includes(MCP_SCOPE)) return {};
-											const consentId = await findConsentId(
-												config.db,
-												user.id,
-												client.clientId,
-												MCP_SCOPE,
-											);
-											return consentId ? { consent_id: consentId } : {};
-										},
+										accessToken: async ({ user, client, scopes, resources, referenceId }) =>
+											mcpAccessTokenClaims({
+												db: config.db,
+												externalMcpResource: config.externalMcpResource,
+												user,
+												client,
+												scopes,
+												resources,
+												referenceId,
+											}),
 									},
 								},
 							],
@@ -517,6 +876,10 @@ export function createAuth(config: AuthConfig) {
 							// consent page names where the grant will go, and consent is never skipped.
 							allowDynamicClientRegistration: true,
 							allowUnauthenticatedClientRegistration: true,
+							clientRegistrationDefaultScopes: OPERATOR_GRANT_SCOPES,
+							clientRegistrationAllowedScopes: config.externalMcpResource
+								? [EXTERNAL_MCP_SCOPE]
+								: [],
 							// Some clients leave out application_type; infer it from the redirect URIs.
 							clientRegistrationDefaultApplicationType: "infer",
 						}),
@@ -526,6 +889,30 @@ export function createAuth(config: AuthConfig) {
 			tanstackStartCookies(),
 		],
 	});
+}
+
+/** The request-local workspace the external consent hook pinned on this session object. */
+function requestLocalExternalWorkspaceOf(session: unknown): unknown {
+	const record = session as
+		| { externalWorkspaceId?: unknown; session?: Record<string, unknown> }
+		| undefined;
+	return record?.externalWorkspaceId ?? record?.session?.externalWorkspaceId;
+}
+
+/** The request-local pinned workspace, when the person really belongs to it. Never the row's active workspace: without the consent hook's own value the request must fail closed. */
+export async function externalWorkspaceReference(
+	db: Database,
+	userId: string,
+	session: unknown,
+): Promise<string | undefined> {
+	const workspaceId = requestLocalExternalWorkspaceOf(session);
+	if (typeof workspaceId !== "string" || !workspaceId) return undefined;
+	const membership = await db
+		.select({ id: schema.member.id })
+		.from(schema.member)
+		.where(and(eq(schema.member.organizationId, workspaceId), eq(schema.member.userId, userId)))
+		.get();
+	return membership ? workspaceId : undefined;
 }
 
 export type Auth = ReturnType<typeof createAuth>;
@@ -571,9 +958,6 @@ export const DEMO_BLOCKED_PATHS: ReadonlySet<string> = new Set([
 	"/deployment/allow/add",
 	"/deployment/allow/remove",
 ]);
-
-/** Lets an agent act as the user in Track: read and change what the user can. */
-export const MCP_SCOPE = "track";
 
 /** What `/organization/leave` answers with once someone has left. */
 const leftMember = z.object({ organizationId: z.string(), userId: z.string() });

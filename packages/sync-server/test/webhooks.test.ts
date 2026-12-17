@@ -1,4 +1,4 @@
-import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
+import { env, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import {
 	addDays,
 	dayIn,
@@ -9,15 +9,17 @@ import {
 	type WebhookInput,
 	type WebhookPayload,
 } from "@gateweave/track-protocol";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/durable-sqlite";
 import { Webhook as Verifier } from "standardwebhooks";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { MemberProfile, WebhookResult, WorkspaceLink } from "../src";
 import { advanceCycles } from "../src/cycles";
 import * as schema from "../src/db/schema";
+import { fromBase64, sealedKeyId, toBase64, webhookSealer } from "../src/webhook-secrets";
 import { RETRY_DELAYS_MS } from "../src/webhooks";
 import { freshWorkspace, type Workspace } from "./client";
+import { webhookSecretSettings } from "./worker";
 
 const owner: MemberProfile = {
 	id: "user-owner",
@@ -1094,6 +1096,134 @@ describe("filters", () => {
 	});
 });
 
+describe("outbound-excluded intake issues", () => {
+	it("never puts copied respondent text in outbound issue payloads, including either side of relations", async () => {
+		const received = receiver();
+		const workspace = await workspaceWithTeams();
+		await createIssue(workspace, owner, "ordinary-a");
+		await createIssue(workspace, owner, "ordinary-b", "team-ops");
+		await workspace.syncMember(triage);
+		await mutate(workspace, owner, {
+			name: "agent.update",
+			args: { id: triage.id, patch: { proposes: ["status"] } },
+		});
+		await mutate(workspace, owner, {
+			name: "team.update",
+			args: { id: "team-eng", patch: { intakeForm: true } },
+		});
+		await mutate(workspace, owner, {
+			name: "team.followIntake",
+			args: { teamId: "team-eng", following: true },
+		});
+		const keys = ok(await workspace.teamIntakeKeys(owner, "team-eng"));
+		if (!keys.formKey) throw new Error("No form key");
+		await createHook(workspace, {
+			events: [
+				"issue.created",
+				"issue.updated",
+				"issue.deleted",
+				"comment.created",
+				"comment.updated",
+				"comment.deleted",
+				"proposal.created",
+				"proposal.updated",
+				"proposal.accepted",
+				"proposal.dismissed",
+				"relation.created",
+				"relation.deleted",
+			],
+		});
+
+		expect(
+			await workspace.fileRequest({
+				via: "form",
+				key: keys.formKey,
+				title: "Ordinary request",
+				description: "ordinary intake text",
+				sortOrder: "a4",
+			}),
+		).toBe(true);
+		const ordinaryCount = (await deliveries(workspace)).length;
+		expect(ordinaryCount).toBe(1);
+
+		const copied = "copied respondent note with @owner and https://respondent.example/private";
+		expect(
+			await workspace.fileRequest({
+				via: "form",
+				key: keys.formKey,
+				title: "Private feedback",
+				description: copied,
+				sortOrder: "a5",
+				outboundExcluded: true,
+			}),
+		).toBe(true);
+		const snapshot = await workspace.snapshot(owner);
+		const privateIssue = snapshot.issues.find((issue) => issue.title === "Private feedback");
+		if (!privateIssue) throw new Error("Excluded request did not sync internally");
+		expect(privateIssue).toMatchObject({ intake: true, description: copied });
+		expect(snapshot.inbox.some((item) => item.issueId === privateIssue.id)).toBe(true);
+
+		const issueId = privateIssue.id;
+		const indexed = await runInDurableObject(workspace, (_, state) =>
+			drizzle(state.storage, { schema }).all<{ issueId: string }>(
+				sql`select issue_id as issueId from issue_search_docs where issue_id = ${issueId}`,
+			),
+		);
+		expect(indexed).toEqual([{ issueId }]);
+		await mutate(workspace, owner, {
+			name: "issue.update",
+			args: { id: issueId, baseVersion: 0, patch: { title: `Edited ${copied}` } },
+		});
+		await mutate(workspace, owner, {
+			name: "comment.create",
+			args: { id: "private-comment", issueId, body: copied },
+		});
+		await mutate(workspace, owner, {
+			name: "comment.update",
+			args: { id: "private-comment", body: `updated ${copied}` },
+		});
+		await mutate(workspace, owner, {
+			name: "comment.delete",
+			args: { id: "private-comment" },
+		});
+		const proposed = await workspace.mutate(triage, `client-${triage.id}`, crypto.randomUUID(), {
+			name: "issue.update",
+			args: { id: issueId, baseVersion: 0, patch: { status: "in_progress" } },
+		} as MutationInput);
+		if (!proposed.ok) throw new Error(`proposal refused: ${proposed.message}`);
+		const [proposal] = proposed.proposed;
+		if (!proposal) throw new Error("No proposal");
+		await mutate(workspace, owner, { name: "proposal.dismiss", args: { id: proposal.id } });
+		await mutate(workspace, owner, {
+			name: "relation.create",
+			args: { id: "rel-private-first", type: "related", issueId, relatedIssueId: "ordinary-a" },
+		});
+		await mutate(workspace, owner, { name: "relation.delete", args: { id: "rel-private-first" } });
+		await mutate(workspace, owner, {
+			name: "relation.create",
+			args: {
+				id: "rel-private-second",
+				type: "related",
+				issueId: "ordinary-b",
+				relatedIssueId: issueId,
+			},
+		});
+		await mutate(workspace, owner, { name: "relation.delete", args: { id: "rel-private-second" } });
+		await mutate(workspace, owner, { name: "issue.accept", args: { id: issueId, status: "todo" } });
+		await mutate(workspace, owner, { name: "issue.delete", args: { id: issueId } });
+
+		expect(await deliveries(workspace)).toHaveLength(ordinaryCount);
+		await deliver(workspace);
+		expect(received).toHaveLength(1);
+		expect(payloadOf(received[0])).toMatchObject({
+			type: "issue.created",
+			data: { issue: { title: "Ordinary request" } },
+		});
+		expect(JSON.stringify(received)).not.toContain("copied respondent note");
+		expect(JSON.stringify(received)).not.toContain("respondent.example");
+	});
+});
+
 describe("proposals", () => {
 	const PROPOSAL_EVENTS: WebhookInput["events"] = [
 		"proposal.created",
@@ -1556,6 +1686,424 @@ describe("management", () => {
 			workspace: { slug: "acme-inc" },
 			issue: { url: "https://track.test/acme-inc/issue/ENG-1" },
 		});
+	});
+});
+
+const KEY_A = "YWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWE=";
+const KEY_B = "YmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmI=";
+
+function clearSecretKeys() {
+	delete webhookSecretSettings.SECRETS_KEY;
+	delete webhookSecretSettings.SECRETS_KEY_PREVIOUS;
+}
+
+async function restart(workspace: Workspace): Promise<Workspace> {
+	await runInDurableObject(workspace, (_, state) => state.abort("restart")).catch(() => {});
+	const fresh = env.WORKSPACE.get(workspace.id);
+	await fresh.moveDigest();
+	return fresh;
+}
+
+async function craftSealedSecret(
+	keyScope: string,
+	aadScope: string,
+	keyId: string,
+	plaintext: string,
+): Promise<string> {
+	const bytes = fromBase64(KEY_A);
+	const hkdf = await crypto.subtle.importKey("raw", bytes, "HKDF", false, ["deriveKey"]);
+	const key = await crypto.subtle.deriveKey(
+		{
+			name: "HKDF",
+			hash: "SHA-256",
+			salt: new TextEncoder().encode("gateweave-track/webhook-secrets/v1"),
+			info: new TextEncoder().encode(keyScope),
+		},
+		hkdf,
+		{ name: "AES-GCM", length: 256 },
+		false,
+		["encrypt"],
+	);
+	const iv = crypto.getRandomValues(new Uint8Array(12));
+	const data = await crypto.subtle.encrypt(
+		{ name: "AES-GCM", iv, additionalData: new TextEncoder().encode(aadScope) },
+		key,
+		new TextEncoder().encode(plaintext),
+	);
+	return `v1.${keyId}.${toBase64(iv)}.${toBase64(new Uint8Array(data))}`;
+}
+
+async function storedSecret(workspace: Workspace, webhookId: string) {
+	return runInDurableObject(
+		workspace,
+		(_, state) =>
+			drizzle(state.storage, { schema })
+				.select({ secret: schema.webhooks.secret })
+				.from(schema.webhooks)
+				.where(eq(schema.webhooks.id, webhookId))
+				.get()?.secret,
+	);
+}
+
+describe("sealing signing secrets", () => {
+	beforeEach(clearSecretKeys);
+	afterEach(clearSecretKeys);
+
+	it("stores createWebhook and rotateSecret secrets sealed, while deliveries verify", async () => {
+		webhookSecretSettings.SECRETS_KEY = KEY_A;
+		const received = receiver();
+		const workspace = await workspaceWithTeams();
+		const created = await createHook(workspace);
+		expect(created.secret.startsWith("whsec_")).toBe(true);
+		expect(await storedSecret(workspace, created.webhook.id)).not.toBe(created.secret);
+		expect(await storedSecret(workspace, created.webhook.id)).toMatch(/^v1\./);
+		expect(ok(await workspace.webhooks(owner)).webhooks[0]?.secretStart).toBe(
+			created.secret.slice(0, 10),
+		);
+
+		await createIssue(workspace, owner, "issue-sealed");
+		await deliver(workspace);
+		expect(
+			new Verifier(created.secret).verify(received[0]?.body ?? "", received[0]?.headers ?? {}),
+		).toBeTruthy();
+
+		const rotated = ok(await workspace.rotateWebhookSecret(owner, created.webhook.id));
+		expect(await storedSecret(workspace, created.webhook.id)).not.toBe(rotated);
+		expect(await storedSecret(workspace, created.webhook.id)).toMatch(/^v1\./);
+		expect(ok(await workspace.webhooks(owner)).webhooks[0]?.secretStart).toBe(rotated.slice(0, 10));
+	});
+
+	it("seals a plaintext row when the workspace object wakes", async () => {
+		const received = receiver();
+		const workspace = await workspaceWithTeams();
+		const created = await createHook(workspace);
+		expect(await storedSecret(workspace, created.webhook.id)).toBe(created.secret);
+
+		webhookSecretSettings.SECRETS_KEY = KEY_A;
+		const restarted = await restart(workspace);
+		await restarted.webhooks(owner);
+		expect(await storedSecret(restarted, created.webhook.id)).not.toBe(created.secret);
+		expect(await storedSecret(restarted, created.webhook.id)).toMatch(/^v1\./);
+
+		await createIssue(restarted, owner, "issue-wake");
+		await deliver(restarted);
+		expect(
+			new Verifier(created.secret).verify(received[0]?.body ?? "", received[0]?.headers ?? {}),
+		).toBeTruthy();
+	});
+
+	it("opens rows under the previous key and seals them under the current one", async () => {
+		webhookSecretSettings.SECRETS_KEY = KEY_A;
+		const received = receiver();
+		const workspace = await workspaceWithTeams();
+		const created = await createHook(workspace);
+		const before = await storedSecret(workspace, created.webhook.id);
+
+		webhookSecretSettings.SECRETS_KEY = KEY_B;
+		webhookSecretSettings.SECRETS_KEY_PREVIOUS = KEY_A;
+		const resealed = await restart(workspace);
+		await resealed.webhooks(owner);
+		const after = await storedSecret(resealed, created.webhook.id);
+		expect(after).toMatch(/^v1\./);
+		expect(after).not.toBe(before);
+		expect(after).not.toBe(created.secret);
+		expect(sealedKeyId(after ?? "")).not.toBe(sealedKeyId(before ?? ""));
+
+		await createIssue(resealed, owner, "issue-resealed");
+		await deliver(resealed);
+		expect(
+			new Verifier(created.secret).verify(received[0]?.body ?? "", received[0]?.headers ?? {}),
+		).toBeTruthy();
+	});
+
+	it("fails a delivery with a secret rotation message when no key opens the row", async () => {
+		webhookSecretSettings.SECRETS_KEY = KEY_A;
+		receiver();
+		const workspace = await workspaceWithTeams();
+		const created = await createHook(workspace);
+
+		webhookSecretSettings.SECRETS_KEY = KEY_B;
+		const unopened = await restart(workspace);
+		const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+		await createIssue(unopened, owner, "issue-unopened");
+		for (let attempt = 0; attempt < RETRY_DELAYS_MS.length + 1; attempt++) {
+			await skipBackoff(unopened);
+			await deliver(unopened);
+		}
+
+		const [delivery] = (await deliveries(unopened)).filter(
+			(row) => row.webhookId === created.webhook.id,
+		);
+		expect(delivery?.status).toBe("failed");
+		expect(delivery?.error).toBe(
+			"The signing secret cannot be opened. Make a new secret for this webhook.",
+		);
+		expect(errors).toHaveBeenCalledWith(
+			"webhook: signing secret could not be opened",
+			expect.objectContaining({ deliveryId: delivery?.id }),
+		);
+	});
+
+	it("binds seals to their workspace and never reuses an IV", async () => {
+		const settings = { SECRETS_KEY: KEY_A };
+		const first = await webhookSealer(settings, "w-one");
+		const other = await webhookSealer(settings, "w-other");
+		if (!first || !other) throw new Error("missing test sealer");
+		const sealed = await first.seal("whsec_test-secret");
+		const sealedAgain = await first.seal("whsec_test-secret");
+		expect(sealedAgain).not.toBe(sealed);
+		await expect(first.open(sealed)).resolves.toBe("whsec_test-secret");
+		await expect(other.open(sealed)).rejects.toThrow("could not be opened");
+		const exact = await craftSealedSecret("w-one", "w-one", first.currentId, "whsec_test-secret");
+		await expect(first.open(exact)).resolves.toBe("whsec_test-secret");
+		const noAad = await craftSealedSecret("w-one", "", first.currentId, "whsec_test-secret");
+		await expect(first.open(noAad)).rejects.toThrow("could not be opened");
+		const noScope = await craftSealedSecret("", "w-one", first.currentId, "whsec_test-secret");
+		await expect(first.open(noScope)).rejects.toThrow("could not be opened");
+	});
+
+	it("refuses an invalid SECRETS_KEY instead of falling back to plaintext", async () => {
+		await expect(webhookSealer({ SECRETS_KEY: "not base64!" }, "w-one")).rejects.toThrow(
+			"SECRETS_KEY must be base64",
+		);
+		await expect(webhookSealer({ SECRETS_KEY: "YQ==" }, "w-one")).rejects.toThrow(
+			"at least 32 bytes",
+		);
+	});
+
+	it("refuses empty key settings as invalid, never as absent", async () => {
+		await expect(webhookSealer({ SECRETS_KEY: "" }, "w-one")).rejects.toThrow("at least 32 bytes");
+		await expect(
+			webhookSealer({ SECRETS_KEY: KEY_A, SECRETS_KEY_PREVIOUS: "" }, "w-one"),
+		).rejects.toThrow("at least 32 bytes");
+
+		for (const [setting, settings] of [
+			["SECRETS_KEY", { SECRETS_KEY: "" }],
+			["SECRETS_KEY_PREVIOUS", { SECRETS_KEY: KEY_A, SECRETS_KEY_PREVIOUS: "" }],
+		] as const) {
+			clearSecretKeys();
+			Object.assign(webhookSecretSettings, settings);
+			const workspace = freshWorkspace();
+			expect(
+				await workspace.createWebhook(owner, link, {
+					url: HOOK_URL,
+					events: ["issue.created"],
+					teamId: null,
+					agentId: null,
+				}),
+			).toMatchObject({ ok: false, reason: "invalid", message: `${setting} is invalid` });
+		}
+	});
+
+	it("refuses a previous key without a current one as an incomplete rotation", async () => {
+		await expect(webhookSealer({ SECRETS_KEY_PREVIOUS: KEY_A }, "w-one")).rejects.toThrow(
+			"SECRETS_KEY is unset",
+		);
+
+		webhookSecretSettings.SECRETS_KEY_PREVIOUS = KEY_A;
+		const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+		const workspace = freshWorkspace();
+		expect(workspace.snapshot(owner)).toBeTruthy();
+		expect(
+			await workspace.createWebhook(owner, link, {
+				url: HOOK_URL,
+				events: ["issue.created"],
+				teamId: null,
+				agentId: null,
+			}),
+		).toMatchObject({
+			ok: false,
+			reason: "invalid",
+			message: "SECRETS_KEY_PREVIOUS is invalid",
+		});
+		expect(errors).toHaveBeenCalledWith(
+			"webhook secrets: sealing key invalid; webhook operations unavailable",
+			{ setting: "SECRETS_KEY_PREVIOUS" },
+		);
+		vi.restoreAllMocks();
+	});
+
+	it("keeps sealing optional only while both settings are absent", async () => {
+		expect(await webhookSealer({}, "w-one")).toBeNull();
+		const workspace = freshWorkspace();
+		const created = ok(
+			await workspace.createWebhook(owner, link, {
+				url: HOOK_URL,
+				events: ["issue.created"],
+				teamId: null,
+				agentId: null,
+			}),
+		);
+		expect(await storedSecret(workspace, created.webhook.id)).toBe(created.secret);
+	});
+
+	it("keeps reads and writes available with an invalid sealing key", async () => {
+		for (const [setting, settings] of [
+			["SECRETS_KEY", { SECRETS_KEY: "YQ==" }],
+			["SECRETS_KEY_PREVIOUS", { SECRETS_KEY: KEY_A, SECRETS_KEY_PREVIOUS: "YQ==" }],
+		] as const) {
+			clearSecretKeys();
+			Object.assign(webhookSecretSettings, settings);
+			const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+			const workspace = freshWorkspace();
+			expect(workspace.snapshot(owner)).toBeTruthy();
+			await mutate(workspace, owner, {
+				name: "team.create",
+				args: { id: `team-${setting}`, key: "ENG", name: "Engineering" },
+			});
+			expect(
+				await workspace.createWebhook(owner, link, {
+					url: HOOK_URL,
+					events: ["issue.created"],
+					teamId: null,
+					agentId: null,
+				}),
+			).toMatchObject({ ok: false, reason: "invalid", message: `${setting} is invalid` });
+			expect(errors).toHaveBeenCalledWith(
+				"webhook secrets: sealing key invalid; webhook operations unavailable",
+				{ setting },
+			);
+			vi.restoreAllMocks();
+		}
+	});
+
+	it("leaves deliveries pending when the sealing key is invalid", async () => {
+		webhookSecretSettings.SECRETS_KEY = KEY_A;
+		receiver();
+		const workspace = await workspaceWithTeams();
+		await createHook(workspace);
+		webhookSecretSettings.SECRETS_KEY = "YQ==";
+		const broken = await restart(workspace);
+		expect(broken.snapshot(owner)).toBeTruthy();
+		const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+
+		await createIssue(broken, owner, "issue-invalid-key");
+		await runDurableObjectAlarm(broken);
+		await vi.waitFor(async () => {
+			const [delivery] = await deliveries(broken);
+			if (!delivery) throw new Error("delivery missing");
+			expect(delivery.status).toBe("pending");
+		});
+		const [delivery] = await deliveries(broken);
+		expect(delivery?.error).toBeNull();
+		expect(errors).toHaveBeenCalledWith(
+			"webhook: deliveries left pending; signing secrets unavailable",
+			{ reason: "SECRETS_KEY is invalid" },
+		);
+	});
+
+	it("refuses to seal for an unnamed workspace object", async () => {
+		await expect(webhookSealer({ SECRETS_KEY: KEY_A }, undefined)).rejects.toThrow(
+			"named workspace",
+		);
+		webhookSecretSettings.SECRETS_KEY = KEY_A;
+		const unnamed = env.WORKSPACE.get(env.WORKSPACE.newUniqueId());
+		expect(await unnamed.snapshot(owner)).toBeTruthy();
+		await mutate(unnamed, owner, {
+			name: "team.create",
+			args: { id: "team-unnamed", key: "ENG", name: "Engineering" },
+		});
+		await expect(createHook(unnamed)).rejects.toThrow("named workspace");
+	});
+
+	it("runs the rest of an unnamed object's alarm, skipping only delivery", async () => {
+		webhookSecretSettings.SECRETS_KEY = KEY_A;
+		const unnamed = env.WORKSPACE.get(env.WORKSPACE.newUniqueId());
+		const now = Date.now();
+		await runInDurableObject(unnamed, (_, state) => {
+			const db = drizzle(state.storage, { schema });
+			db.insert(schema.webhooks)
+				.values({
+					id: "hook-unnamed-alarm",
+					url: HOOK_URL,
+					events: ["issue.created"],
+					teamId: null,
+					agentId: null,
+					secret: "whsec_seeded",
+					secretStart: "whsec_see",
+					active: true,
+					createdAt: now,
+					updatedAt: now,
+				})
+				.run();
+			db.insert(schema.webhookDeliveries)
+				.values({
+					id: "delivery-unnamed-alarm",
+					webhookId: "hook-unnamed-alarm",
+					event: "issue.created",
+					payload: "{}",
+					status: "pending",
+					attempts: 0,
+					nextAttemptAt: 0,
+					createdAt: now,
+					updatedAt: now,
+				})
+				.run();
+		});
+		const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+
+		await runDurableObjectAlarm(unnamed);
+
+		// Only the delivery is skipped: it is still pending, unattempted, while the alarm
+		// finished the rest of its round and set the next one.
+		const [delivery] = await runInDurableObject(unnamed, (_, state) =>
+			drizzle(state.storage, { schema }).select().from(schema.webhookDeliveries).all(),
+		);
+		expect(delivery).toMatchObject({ status: "pending", attempts: 0, error: null });
+		expect(errors).toHaveBeenCalledWith(
+			"webhook: deliveries left pending; signing secrets unavailable",
+			{ reason: "Webhook secrets need a named workspace" },
+		);
+		const nextAlarm = await runInDurableObject(unnamed, (_, state) => state.storage.getAlarm());
+		expect(nextAlarm).not.toBeNull();
+	});
+
+	it("refuses to rotate a webhook secret while the sealing key is invalid", async () => {
+		webhookSecretSettings.SECRETS_KEY = KEY_A;
+		const workspace = await workspaceWithTeams();
+		const hook = await createHook(workspace);
+		webhookSecretSettings.SECRETS_KEY = "YQ==";
+		const broken = await restart(workspace);
+		const rotated = await broken.rotateWebhookSecret(owner, hook.webhook.id);
+		expect(rotated).toMatchObject({
+			ok: false,
+			reason: "invalid",
+			message: "SECRETS_KEY is invalid",
+		});
+		// A stranger is refused before the key's health is even looked at.
+		expect(await broken.rotateWebhookSecret(alice, hook.webhook.id)).toMatchObject({
+			ok: false,
+			reason: "forbidden",
+		});
+	});
+
+	it("checks rights before the key's health when creating a webhook", async () => {
+		webhookSecretSettings.SECRETS_KEY = "YQ==";
+		const workspace = await workspaceWithTeams();
+		const input = {
+			url: HOOK_URL,
+			events: ["issue.created" as const],
+			teamId: null,
+			agentId: null,
+		};
+		expect(await workspace.createWebhook(alice, link, input)).toMatchObject({
+			ok: false,
+			reason: "forbidden",
+		});
+		expect(await workspace.createWebhook(owner, link, input)).toMatchObject({
+			ok: false,
+			reason: "invalid",
+			message: "SECRETS_KEY is invalid",
+		});
+	});
+
+	it("keeps plaintext behavior unchanged without SECRETS_KEY", async () => {
+		const workspace = await workspaceWithTeams();
+		const created = await createHook(workspace);
+		expect(await storedSecret(workspace, created.webhook.id)).toBe(created.secret);
+		expect(ok(await workspace.webhooks(owner)).webhooks[0]?.secretStart).toBe(
+			created.secret.slice(0, 10),
+		);
 	});
 });
 

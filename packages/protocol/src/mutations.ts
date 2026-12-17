@@ -5,6 +5,7 @@ import {
 	AGENT_CHANGE_KINDS,
 	ISSUE_LAYOUTS,
 	ISSUE_PRIORITIES,
+	MAX_ACTIVE_HOLDS,
 	MAX_AUTOMATION_MONTHS,
 	MAX_LABELS_PER_ISSUE,
 	MEMBER_ROLES,
@@ -20,6 +21,7 @@ import { userText } from "./text";
 
 /** Client-generated ids. UUIDv7 is recommended so ids sort by creation time. */
 const id = z.string().min(1).max(64);
+export const MAX_BATCH_UNDO_ACTIVITIES = 20;
 const teamKey = z
 	.string()
 	.regex(/^[A-Z][A-Z0-9]{0,6}$/, "1-7 uppercase letters or digits, starting with a letter");
@@ -52,6 +54,52 @@ export const calendarDate = z
 /** Points. Teams pick their own scale; 0 is a valid size, for work too small to count. */
 export const estimate = z.number().int().min(0).max(1000);
 export const MAX_COMMENT_BODY_LENGTH = 100_000;
+export const commentRoutingFields = z.strictObject({
+	type: z.enum(["question", "decision", "ack", "status", "design", "review-request"]).optional(),
+	waiting_on: z.array(id).max(100).optional(),
+	requires_reply: z.boolean().optional(),
+	due_at: z.iso.datetime({ offset: true }).optional(),
+	supersedes: id.optional(),
+	ack_of: id.optional(),
+});
+
+export const commentRouting = commentRoutingFields
+	.transform((input) => {
+		const waiting_on = [...new Set(input.waiting_on ?? [])].sort();
+		return {
+			type: input.type ?? ("status" as const),
+			waiting_on,
+			requires_reply: input.requires_reply ?? waiting_on.length > 0,
+			...(input.due_at && { due_at: new Date(input.due_at).toISOString() }),
+			...(input.supersedes && { supersedes: input.supersedes }),
+			...(input.ack_of && { ack_of: input.ack_of }),
+		};
+	})
+	.refine(
+		(value) =>
+			value.waiting_on.length > 0 ||
+			(!value.requires_reply && value.type !== "question" && value.type !== "review-request"),
+		"A request must name at least one recipient.",
+	)
+	.refine((value) => !value.ack_of || !value.supersedes, "Use only one of ack_of and supersedes.");
+/** Explicit defaults are equivalent to an ordinary comment, including on retries. */
+export function effectiveCommentRouting(value: z.infer<typeof commentRouting> | undefined) {
+	if (
+		value &&
+		value.type === "status" &&
+		value.waiting_on.length === 0 &&
+		!value.requires_reply &&
+		!value.due_at &&
+		!value.ack_of &&
+		!value.supersedes
+	)
+		return undefined;
+	return value;
+}
+
+/** Only the server can mark an attempted answer as unauthorized. */
+export type CommentRouting = z.infer<typeof commentRouting> & { rejected_ack_of?: string };
+
 const commentBody = userText.trim().min(1).max(MAX_COMMENT_BODY_LENGTH);
 /**
  * When an issue, comment or project update was first written, in the tracker it is imported
@@ -102,7 +150,7 @@ const nonEmpty = (patch: object) => Object.keys(patch).length > 0;
 // Rules. The shapes mirror the types in `rules.ts`; what a name or an id refers to is checked on
 // the server, which knows the workspace.
 const ruleName = userText.trim().min(1).max(128);
-const ruleTrigger = z.discriminatedUnion("kind", [
+export const ruleTriggerSchema = z.discriminatedUnion("kind", [
 	z.object({ kind: z.literal("issue.created") }),
 	z.object({
 		kind: z.literal("issue.updated"),
@@ -110,7 +158,7 @@ const ruleTrigger = z.discriminatedUnion("kind", [
 	}),
 	z.object({ kind: z.literal("comment.created") }),
 ]);
-const ruleCondition = z.discriminatedUnion("kind", [
+export const ruleConditionSchema = z.discriminatedUnion("kind", [
 	z.object({ kind: z.literal("status"), is: statusKey }),
 	z.object({ kind: z.literal("priority"), is: priority }),
 	z.object({ kind: z.literal("assignee"), is: id.nullable() }),
@@ -121,7 +169,7 @@ const ruleCondition = z.discriminatedUnion("kind", [
 	z.object({ kind: z.literal("actorRole"), is: z.enum(MEMBER_ROLES) }),
 ]);
 const ruleCommentBody = userText.trim().min(1).max(MAX_COMMENT_BODY_LENGTH);
-const ruleAction = z.discriminatedUnion("kind", [
+export const ruleActionSchema = z.discriminatedUnion("kind", [
 	z.object({ kind: z.literal("setStatus"), status: statusKey }),
 	z.object({ kind: z.literal("setPriority"), priority }),
 	z.object({ kind: z.literal("assign"), memberId: id.nullable() }),
@@ -138,9 +186,9 @@ const ruleAction = z.discriminatedUnion("kind", [
 const ruleFields = {
 	name: ruleName,
 	enabled: z.boolean(),
-	trigger: ruleTrigger,
-	conditions: z.array(ruleCondition).max(MAX_RULE_CONDITIONS),
-	actions: z.array(ruleAction).min(1).max(MAX_RULE_ACTIONS),
+	trigger: ruleTriggerSchema,
+	conditions: z.array(ruleConditionSchema).max(MAX_RULE_CONDITIONS),
+	actions: z.array(ruleActionSchema).min(1).max(MAX_RULE_ACTIONS),
 };
 
 /** Inbox items one `inbox.update` changes at most, as when marking everything read. */
@@ -254,6 +302,21 @@ export const mutationSchema = z.discriminatedUnion("name", [
 		}),
 	}),
 	z.object({
+		name: z.literal("activity.undo"),
+		args: z.strictObject({ activityId: id, issueId: id }),
+	}),
+	z.object({
+		name: z.literal("activity.undoBatch"),
+		args: z.strictObject({
+			issueId: id,
+			activityIds: z
+				.array(id)
+				.min(2)
+				.max(MAX_BATCH_UNDO_ACTIVITIES)
+				.refine((ids) => new Set(ids).size === ids.length, "Select each activity once"),
+		}),
+	}),
+	z.object({
 		name: z.literal("issue.delete"),
 		args: z.object({ id }),
 	}),
@@ -275,6 +338,59 @@ export const mutationSchema = z.discriminatedUnion("name", [
 			id,
 			reply: z.object({ id, body: commentBody }).optional(),
 		}),
+	}),
+	// Only a human owner or admin approves: an agent never holds this authority, whatever
+	// workspace role it carries. The approval names the exact issue version its approver saw;
+	// the server refuses any other, inside the same transaction as the write.
+	z.object({
+		name: z.literal("issue.approve"),
+		args: z.object({
+			id,
+			issueId: id,
+			issueVersion: z.number().int().positive(),
+			lane: z.string().min(1).max(128),
+			bindingId: z.string().min(1).max(128),
+			expiresAt: z.number().int().positive(),
+		}),
+	}),
+	z.object({
+		name: z.literal("issue.revokeApproval"),
+		args: z.object({ id }),
+	}),
+	// Hold state starts unknown after migration: one deliberate human initialization,
+	// reconciled against existing sources, writes the first snapshot atomically — empty
+	// or with the observed active entries. Unknown is not empty, and the read says so.
+	z.object({
+		name: z.literal("holds.initialize"),
+		args: z.object({
+			entries: z
+				.array(
+					z.object({
+						id,
+						label: z
+							.string()
+							.regex(/^[A-Za-z0-9][A-Za-z0-9._:-]*$/)
+							.max(128),
+						kind: z.enum(["release", "incident"]),
+					}),
+				)
+				.max(MAX_ACTIVE_HOLDS),
+		}),
+	}),
+	z.object({
+		name: z.literal("holds.set"),
+		args: z.object({
+			id,
+			label: z
+				.string()
+				.regex(/^[A-Za-z0-9][A-Za-z0-9._:-]*$/)
+				.max(128),
+			kind: z.enum(["release", "incident"]),
+		}),
+	}),
+	z.object({
+		name: z.literal("holds.clear"),
+		args: z.object({ id }),
 	}),
 	// Adding and removing labels are set operations rather than a patch of `labelIds`, so that
 	// people labeling the same issue at the same time never conflict.
@@ -371,7 +487,17 @@ export const mutationSchema = z.discriminatedUnion("name", [
 	}),
 	z.object({
 		name: z.literal("comment.create"),
-		args: z.object({ id, issueId: id, body: commentBody, createdAt: importedCreatedAt }),
+		args: z.object({
+			id,
+			issueId: id,
+			body: commentBody,
+			routing: commentRouting.transform(effectiveCommentRouting).optional(),
+			createdAt: importedCreatedAt,
+			idempotencyFingerprint: z
+				.string()
+				.regex(/^[a-f0-9]{64}$/)
+				.optional(),
+		}),
 	}),
 	// Only the author edits a comment, so there is no one to conflict with: the last edit wins.
 	z.object({

@@ -181,6 +181,62 @@ export function limitBadSourceKeys(address: string): Promise<Decision> {
 }
 
 /**
+ * Reads one external AI client can make through `/mcp/external`: 120 an hour and 600 a day with
+ * one user's grant, and no more than 30 an hour or 180 a day against one workspace.
+ */
+export const EXTERNAL_MCP_CALLS_PER_CLIENT_USER: Rule[] = [
+	{ window: 60 * 60, max: 120 },
+	{ window: 24 * 60 * 60, max: 600 },
+];
+export const EXTERNAL_MCP_CALLS_PER_CLIENT_WORKSPACE: Rule[] = [
+	{ window: 60 * 60, max: 30 },
+	{ window: 24 * 60 * 60, max: 180 },
+];
+
+/**
+ * Refused external calls are evidence, but a refused caller must not turn each repeated request
+ * into another database write. The first refusal of each constant kind in a minute is audited;
+ * the rest only consume the caller's existing request allowance. Kinds are fixed by the server,
+ * never taken from a tool name or other attacker-controlled input.
+ */
+export const EXTERNAL_MCP_REFUSAL_AUDITS: Rule[] = [{ window: 60, max: 1 }];
+
+/** Whether this refusal may write its audit row. Keys are scoped to the approved workspace. */
+export async function allowExternalMcpRefusalAudit(
+	clientId: string,
+	userId: string,
+	workspaceSlug: string,
+	kind: "hidden-tool" | "rate-limit" | "workspace",
+): Promise<boolean> {
+	return (
+		await consumeDurably(
+			`external-mcp-refusal-audit:${clientId}:${userId}:${workspaceSlug}:${kind}`,
+			EXTERNAL_MCP_REFUSAL_AUDITS,
+		)
+	).allowed;
+}
+
+/** Counts one external MCP tool call. Ids are hashed before they become object names. */
+export async function allowExternalMcpCall(
+	clientId: string,
+	userId: string,
+	workspaceSlug: string | null,
+): Promise<boolean> {
+	const byUser = await consumeDurably(
+		`external-mcp-user:${clientId}:${userId}`,
+		EXTERNAL_MCP_CALLS_PER_CLIENT_USER,
+	);
+	if (!byUser.allowed) return false;
+	if (!workspaceSlug) return true;
+	return (
+		await consumeDurably(
+			`external-mcp-workspace:${clientId}:${workspaceSlug}`,
+			EXTERNAL_MCP_CALLS_PER_CLIENT_WORKSPACE,
+		)
+	).allowed;
+}
+
+/**
  * Better Auth's rate limit storage. Better Auth counts per client address and path. Paths with
  * a rule of their own (sign-in, sign-up, password reset, invitations, OAuth) are counted in a
  * Durable Object, so their limits hold across every isolate and location; in memory, each

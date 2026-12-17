@@ -26,13 +26,18 @@ export default defineConfig(({ command }) => ({
 			persistState: process.env.TRACK_STATE_DIR ? { path: process.env.TRACK_STATE_DIR } : true,
 			config: (config) => {
 				// The end-to-end build (e2e/build.mjs) pins the address the tests use, which is what
-				// turns /mcp on, so the tests can play an agent. It also points at their stand-in for an
+				// turns /mcp and its external façade on, so the tests can play an agent. It also points at their stand-in for an
 				// OpenID Connect provider (e2e/provider.mjs), and turns push on with a key of its own.
 				const e2e = process.env.TRACK_E2E
 					? {
+							// The tests provide every secret through dist/server/.dev.vars, including the
+							// optional Turnstile pair. Leaving no required secret here lets Wrangler read
+							// those values without writing them into the deployable generated config.
+							secrets: { required: [] },
 							vars: {
 								...config.vars,
 								BETTER_AUTH_URL: E2E_ORIGIN,
+								EXTERNAL_MCP: "1",
 								OIDC_ISSUER: E2E_PROVIDER,
 								OIDC_CLIENT_ID: "track-e2e",
 								OIDC_CLIENT_SECRET: "track-e2e-secret",
@@ -40,6 +45,12 @@ export default defineConfig(({ command }) => ({
 								LEGAL_NOTICE_URL: "https://legal.example/notice",
 								PRIVACY_POLICY_URL: "https://legal.example/privacy",
 								TERMS_URL: "https://legal.example/terms",
+								// Empty placeholders make the optional bindings exist in the generated
+								// test Worker; dist/server/.dev.vars fills them locally, so the published
+								// test pair never enters the deployable config.
+								TURNSTILE_SITE_KEY: "",
+								TURNSTILE_SECRET_KEY: "",
+								GATEWEAVE_ENVIRONMENT: "",
 								PUSH_VAPID_KEY: JSON.stringify(
 									generateKeyPairSync("ec", { namedCurve: "P-256" }).privateKey.export({
 										format: "jwk",
@@ -108,7 +119,11 @@ function serviceWorker(): Plugin {
 		async generateBundle(_options, bundle) {
 			const { publicDir } = this.environment.config;
 			const publicFiles = readdirSync(publicDir, { withFileTypes: true })
-				.filter((entry) => entry.isFile())
+				// `_headers` and `_redirects` are Workers static-asset metadata, not files a browser
+				// can download, so the service worker must not keep them as app files.
+				.filter(
+					(entry) => entry.isFile() && entry.name !== "_headers" && entry.name !== "_redirects",
+				)
 				.map((entry) => entry.name);
 			const bundled = Object.values(bundle)
 				.map((output) => output.fileName)

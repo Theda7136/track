@@ -97,8 +97,8 @@ describe("a Track export read back", () => {
 		cycles: null,
 		archiveAfterMonths: null,
 		closeAfterMonths: null,
-		intakeFormKey: null,
-		intakeEmailKey: null,
+		intakeForm: false,
+		intakeEmail: false,
 		intakeFollowers: [],
 		createdAt: 1,
 		updatedAt: 1,
@@ -137,6 +137,7 @@ describe("a Track export read back", () => {
 		updatedAt: created,
 		archivedAt: null,
 		intake: false,
+		outboundExcluded: false,
 	};
 	const issues: Issue[] = [
 		{

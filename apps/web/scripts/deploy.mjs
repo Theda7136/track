@@ -15,8 +15,8 @@ import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { unstable_readConfig } from "wrangler";
 import { bucketCreateArgs, bucketCreateOutcome } from "./bucket.mjs";
+import { readDeployConfig } from "./deploy-config.mjs";
 
 const require = createRequire(import.meta.url);
 // Wrangler runs from the repository root: wrangler.jsonc is there, and so is the build's pointer
@@ -49,8 +49,7 @@ function ask(args) {
 	throw error;
 }
 
-function databaseExists() {
-	const config = unstable_readConfig({ config: join(root, "wrangler.jsonc") });
+function databaseExists(config) {
 	const database = config.d1_databases.find(({ binding }) => binding === "DB");
 	if (!database) throw new Error('wrangler.jsonc has no D1 database bound as "DB"');
 	if (database.database_id) return true;
@@ -71,8 +70,7 @@ function workerExists() {
 
 const migrate = () => wrangler(["d1", "migrations", "apply", "DB", "--remote"]);
 
-function ensureBucket() {
-	const config = unstable_readConfig({ config: join(root, "wrangler.jsonc") });
+function ensureBucket(config) {
 	const bucket = config.r2_buckets.find(({ binding }) => binding === "FILES");
 	// Without the binding, Track runs with attachments off.
 	if (!bucket?.bucket_name) return;
@@ -99,9 +97,10 @@ function ensureBucket() {
 	}
 }
 
+const config = readDeployConfig(root);
 run("vite", "vite", ["build"]);
-ensureBucket();
-const exists = databaseExists();
+ensureBucket(config);
+const exists = databaseExists(config);
 if (exists) migrate();
 if (workerExists()) {
 	wrangler(["deploy"]);

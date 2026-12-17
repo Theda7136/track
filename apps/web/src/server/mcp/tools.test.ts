@@ -59,8 +59,8 @@ const team: Team = {
 	cycles: null,
 	archiveAfterMonths: null,
 	closeAfterMonths: null,
-	intakeFormKey: null,
-	intakeEmailKey: null,
+	intakeForm: false,
+	intakeEmail: false,
 	intakeFollowers: [],
 	createdAt: 0,
 	updatedAt: 0,
@@ -83,6 +83,7 @@ class FakeWorkspace implements WorkspaceAccess {
 	labels: Label[] = [];
 	templates: IssueTemplate[] = [];
 	comments_: Comment[] = [];
+	commentFingerprints = new Map<string, string>();
 	activities_: Activity[] = [];
 	mutations: Mutation[] = [];
 	nextResult: MutateResult | null = null;
@@ -122,6 +123,10 @@ class FakeWorkspace implements WorkspaceAccess {
 		this.queries.push(query);
 		return this.#findIssues(query);
 	}
+	async changes(since?: number, limit?: number) {
+		return { cursor: since ?? 10, reset: since === undefined, hasMore: limit === 1, changes: [] };
+	}
+
 	async issuePage(query: IssueQuery, expectedVersion?: number) {
 		this.queries.push(query);
 		const version = this.mutations.length;
@@ -287,6 +292,7 @@ class FakeWorkspace implements WorkspaceAccess {
 				updatedAt: Date.UTC(2026, 9, 27),
 				archivedAt: null,
 				intake: args.intake ?? false,
+				outboundExcluded: false,
 			});
 		} else if (mutation.name === "issue.update") {
 			const { id, patch } = mutation.args;
@@ -352,8 +358,8 @@ class FakeWorkspace implements WorkspaceAccess {
 				cycles: null,
 				archiveAfterMonths: null,
 				closeAfterMonths: null,
-				intakeFormKey: null,
-				intakeEmailKey: null,
+				intakeForm: false,
+				intakeEmail: false,
 				intakeFollowers: [],
 				createdAt: 0,
 				updatedAt: 0,
@@ -385,8 +391,30 @@ class FakeWorkspace implements WorkspaceAccess {
 				updatedAt: at,
 			});
 		} else if (mutation.name === "comment.create") {
+			const { idempotencyFingerprint, ...commentArgs } = mutation.args;
+			const existing = this.comments_.find((comment) => comment.id === commentArgs.id);
+			if (existing) {
+				if (idempotencyFingerprint !== undefined) {
+					if (
+						existing.authorId === this.me.id &&
+						existing.issueId === commentArgs.issueId &&
+						existing.body === commentArgs.body &&
+						this.commentFingerprints.get(commentArgs.id) === idempotencyFingerprint
+					)
+						return { ok: true, version, proposed };
+					return {
+						ok: false,
+						reason: "invalid",
+						message: "This comment idempotency key already names a different or deleted comment.",
+					};
+				}
+				return { ok: false, reason: "invalid", message: "Comment id already exists" };
+			}
 			const at = Date.UTC(2026, 9, 28);
-			this.comments_.push({ ...mutation.args, authorId: this.me.id, createdAt: at, updatedAt: at });
+			this.comments_.push({ ...commentArgs, authorId: this.me.id, createdAt: at, updatedAt: at });
+			if (idempotencyFingerprint !== undefined) {
+				this.commentFingerprints.set(commentArgs.id, idempotencyFingerprint);
+			}
 		} else if (mutation.name === "comment.update") {
 			const comment = this.comments_.find((row) => row.id === mutation.args.id);
 			if (!comment) return { ok: false, reason: "not_found", message: "Comment not found" };
@@ -444,7 +472,9 @@ describe("Track MCP tools", () => {
 			"get_panel",
 			"get_workspace",
 			"link_issues",
+			"list_changes",
 			"list_project_updates",
+			"list_waiting",
 			"list_workspaces",
 			"open_panel",
 			"post_project_update",
@@ -664,6 +694,76 @@ describe("Track MCP tools", () => {
 			text: expect.stringContaining("Start again without a cursor"),
 		});
 		expect((await read()).nextCursor).toBeTruthy();
+	});
+
+	it("retries explicit routing defaults as a plain comment", async () => {
+		await created({ title: "Plain comment" });
+		const input = { workspace: "acme", key: "ENG-1", body: "Done", idempotencyKey: "plain" };
+		const spy = vi.spyOn(workspace, "mutate");
+		const plain = await call("add_comment", input);
+		expect(plain.isError).not.toBe(true);
+		for (const fields of [{ waiting_on: [] }, { type: "status" }, { requires_reply: false }]) {
+			const retry = await call("add_comment", { ...input, ...fields });
+			expect(retry.structuredContent).toEqual(plain.structuredContent);
+			expect(spy.mock.lastCall?.[0]).toEqual(spy.mock.calls[0]?.[0]);
+		}
+		spy.mockRestore();
+		expect(workspace.comments_).toHaveLength(1);
+	});
+
+	it("recovers an exact comment retry after the first write's reply is lost", async () => {
+		await created({ title: "Weekly report" });
+		const input = {
+			workspace: "acme",
+			key: "ENG-1",
+			body: "A verified weekly receipt",
+			idempotencyKey: "weekly:2026-12-14",
+		};
+		const mutate = workspace.mutate.bind(workspace);
+		const lost = vi.spyOn(workspace, "mutate").mockImplementationOnce(async (mutation) => {
+			await mutate(mutation);
+			return { ok: false, reason: "conflict", message: "Synthetic lost receipt" };
+		});
+		expect((await call("add_comment", input)).isError).toBe(true);
+		lost.mockRestore();
+		const retries = await Promise.all([call("add_comment", input), call("add_comment", input)]);
+		expect(retries[0].structuredContent).toEqual(retries[1].structuredContent);
+		expect(retries[0].structuredContent).toMatchObject({
+			id: workspace.comments_[0]?.id,
+			body: input.body,
+		});
+		expect(workspace.comments_).toHaveLength(1);
+	});
+
+	it("scopes comment retry keys by author and issue, and refuses a changed, edited or deleted receipt", async () => {
+		await created({ title: "First discussion" });
+		await created({ title: "Second discussion" });
+		const input = {
+			workspace: "acme",
+			key: "ENG-1",
+			body: "First receipt",
+			idempotencyKey: "one-operation",
+		};
+		const first = await call("add_comment", input);
+		expect(first.isError).not.toBe(true);
+		const changed = await call("add_comment", { ...input, body: "Different receipt" });
+		expect(changed.isError).toBe(true);
+		expect(changed.content[0]).toMatchObject({ text: expect.stringContaining("idempotency key") });
+		const deleted = vi.spyOn(workspace, "comments").mockResolvedValueOnce([]);
+		expect((await call("add_comment", input)).isError).toBe(true);
+		deleted.mockRestore();
+		const edited = { workspace: input.workspace, key: input.key, body: "Edited receipt" };
+		const { id } = first.structuredContent as { id: string };
+		expect((await call("update_comment", { ...edited, id })).isError).not.toBe(true);
+		expect((await call("add_comment", { ...input, body: edited.body })).isError).toBe(true);
+		expect((await call("add_comment", input)).isError).toBe(true);
+		const secondIssue = await call("add_comment", { ...input, key: "ENG-2" });
+		workspace.me = { ...me, id: "agent-bot", role: "agent" };
+		const secondAuthor = await call("add_comment", input);
+		expect(secondIssue.isError).not.toBe(true);
+		expect(secondAuthor.isError).not.toBe(true);
+		expect(workspace.comments_).toHaveLength(3);
+		expect(new Set(workspace.comments_.map(({ id }) => id)).size).toBe(3);
 	});
 
 	it("edits only the caller's comment, including for an agent", async () => {
@@ -1525,6 +1625,90 @@ describe("Track MCP tools", () => {
 		});
 
 		expect(result.structuredContent).toMatchObject({ issues: [{ key: "ENG-1", title: "Mine" }] });
+	});
+
+	it("projects a chronological comment window and resumes exclusively", async () => {
+		await created({ title: "Long thread" });
+		const input = { workspace: "acme", key: "ENG-1" };
+		for (let i = 0; i < 30; i++) {
+			await call("add_comment", { ...input, body: "Update " + i });
+		}
+		const full = (await call("get_issue", input)).structuredContent;
+		const comments = workspace.comments_;
+		expect(full).toMatchObject({ comments: expect.any(Array) });
+		expect(full).toHaveProperty("comments.length", 30);
+		const beforeTail = comments[27];
+		const latest = comments[29];
+		if (!beforeTail || !latest) throw new Error("Missing comment fixtures");
+		const fields = ["comments"];
+		const tail = (await call("get_issue", { ...input, fields, comments: { last: 2 } }))
+			.structuredContent;
+		expect(tail).toEqual({
+			key: "ENG-1",
+			comments: [
+				expect.objectContaining({ body: "Update 28" }),
+				expect.objectContaining({ body: "Update 29" }),
+			],
+		});
+		expect(JSON.stringify(tail).length).toBeLessThan(JSON.stringify(full).length * 0.7);
+		const after = async (since: string) =>
+			(await call("get_issue", { ...input, fields, comments: { since } })).structuredContent;
+		expect(await after(beforeTail.id)).toEqual(tail);
+		expect(await after(latest.id)).toEqual({ key: "ENG-1", comments: [] });
+	});
+
+	it("skips unrequested comments and refuses ambiguous or stale windows", async () => {
+		await created({ title: "First" });
+		await created({ title: "Second" });
+		const input = { workspace: "acme", key: "ENG-1" };
+		await call("add_comment", { ...input, key: "ENG-2", body: "Private to the other issue" });
+		const other = workspace.comments_[0];
+		if (!other) throw new Error("Missing comment on ENG-2");
+		for (const comments of [
+			{ last: 0 },
+			{ last: 101 },
+			{ last: 1.5 },
+			{ since: " " },
+			{ last: 1, since: "a" },
+			{ since: other.id },
+			{ since: "missing" },
+		]) {
+			expect((await call("get_issue", { ...input, comments })).isError).toBe(true);
+		}
+		for (const fields of [[], ["unknown"], ["title"]]) {
+			expect((await call("get_issue", { ...input, fields, comments: { last: 1 } })).isError).toBe(
+				true,
+			);
+		}
+		workspace.comments = async () => {
+			throw new Error("Unrequested comments");
+		};
+		expect((await call("get_issue", { ...input, fields: ["title"] })).structuredContent).toEqual({
+			key: "ENG-1",
+			title: "First",
+		});
+	});
+
+	it("scopes list_changes to membership and validates the page bounds", async () => {
+		const workspace = "acme";
+		expect((await call("list_changes", { workspace })).structuredContent).toEqual({
+			cursor: 10,
+			reset: true,
+			hasMore: false,
+			changes: [],
+		});
+		expect(
+			(await call("list_changes", { workspace, since: 8, limit: 1 })).structuredContent,
+		).toMatchObject({ cursor: 8, reset: false, hasMore: true });
+		for (const input of [
+			{ workspace: "other" },
+			{ workspace, since: -1 },
+			{ workspace, since: 1.5 },
+			{ workspace, limit: 51 },
+			{ workspace, limit: 0 },
+		]) {
+			expect((await call("list_changes", input)).isError).toBe(true);
+		}
 	});
 
 	it("reads an issue by key, and says when there is none", async () => {

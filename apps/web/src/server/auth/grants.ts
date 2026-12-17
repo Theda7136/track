@@ -1,6 +1,7 @@
-import { and, eq, max } from "drizzle-orm";
+import { and, eq, exists, max } from "drizzle-orm";
 import type { Database } from "../db";
 import { schema } from "../db";
+import { EXTERNAL_MCP_SCOPE, MCP_SCOPE } from "./scopes";
 
 /**
  * What a person lets AI assistants do as them: the OAuth clients they approved on the consent page.
@@ -15,6 +16,13 @@ export interface Grant {
 	/** The first address the app sends the person back to. */
 	redirectUri: string | null;
 	scopes: string[];
+	/** Whether any approval lets the client act as the person across their workspaces. */
+	operatorAccess: boolean;
+	/**
+	 * The workspace each external read-only approval is pinned to. Null means the workspace cannot
+	 * be resolved through the person's current membership, so its name is never shown.
+	 */
+	externalWorkspaces: ({ name: string; slug: string } | null)[];
 	/** When the person allowed it, or allowed it again. */
 	allowedAt: number;
 	/**
@@ -50,9 +58,27 @@ export async function listGrants(db: Database, userId: string): Promise<Grant[]>
 			updatedAt: schema.oauthConsent.updatedAt,
 			name: schema.oauthClient.name,
 			redirectUris: schema.oauthClient.redirectUris,
+			workspace: { name: schema.organization.name, slug: schema.organization.slug },
 		})
 		.from(schema.oauthConsent)
 		.innerJoin(schema.oauthClient, eq(schema.oauthClient.clientId, schema.oauthConsent.clientId))
+		.leftJoin(
+			schema.organization,
+			and(
+				eq(schema.organization.id, schema.oauthConsent.referenceId),
+				exists(
+					db
+						.select({ id: schema.member.id })
+						.from(schema.member)
+						.where(
+							and(
+								eq(schema.member.organizationId, schema.organization.id),
+								eq(schema.member.userId, schema.oauthConsent.userId),
+							),
+						),
+				),
+			),
+		)
 		.where(eq(schema.oauthConsent.userId, userId));
 	const used = await db
 		.select({
@@ -63,22 +89,35 @@ export async function listGrants(db: Database, userId: string): Promise<Grant[]>
 		.where(eq(schema.oauthRefreshToken.userId, userId))
 		.groupBy(schema.oauthRefreshToken.clientId);
 	const lastUsed = new Map(used.map(({ clientId, at }) => [clientId, at]));
-
 	const grants = new Map<string, Grant>();
 	for (const consent of consents) {
 		const allowedAt = Math.max(consent.createdAt.getTime(), consent.updatedAt.getTime());
 		const rotated = lastUsed.get(consent.clientId);
 		const lastUsedAt = rotated ? new Date(rotated).getTime() : null;
+		const scopes = strings(consent.scopes);
 		const grant: Grant = {
 			clientId: consent.clientId,
 			name: consent.name?.trim() || null,
 			redirectUri: strings(consent.redirectUris)[0] ?? null,
-			scopes: strings(consent.scopes),
+			scopes,
+			operatorAccess: scopes.includes(MCP_SCOPE),
+			externalWorkspaces: scopes.includes(EXTERNAL_MCP_SCOPE) ? [consent.workspace] : [],
 			allowedAt,
 			lastUsedAt,
 		};
 		const seen = grants.get(consent.clientId);
-		if (!seen || seen.allowedAt < allowedAt) grants.set(consent.clientId, grant);
+		if (!seen) {
+			grants.set(consent.clientId, grant);
+			continue;
+		}
+		const latest = seen.allowedAt >= allowedAt ? seen : grant;
+		seen.externalWorkspaces.push(...grant.externalWorkspaces);
+		grants.set(consent.clientId, {
+			...latest,
+			scopes: [...new Set([...seen.scopes, ...scopes])].sort(),
+			operatorAccess: seen.operatorAccess || grant.operatorAccess,
+			externalWorkspaces: seen.externalWorkspaces,
+		});
 	}
 	return [...grants.values()].sort(
 		(a, b) => (b.lastUsedAt ?? b.allowedAt) - (a.lastUsedAt ?? a.allowedAt),
@@ -112,16 +151,22 @@ export async function findConsentId(
 	userId: string,
 	clientId: string,
 	scope: string,
+	referenceId?: string,
 ): Promise<string | null> {
 	const rows = await db
 		.select({
 			id: schema.oauthConsent.id,
 			scopes: schema.oauthConsent.scopes,
+			referenceId: schema.oauthConsent.referenceId,
 			updatedAt: schema.oauthConsent.updatedAt,
 		})
 		.from(schema.oauthConsent)
 		.where(and(eq(schema.oauthConsent.userId, userId), eq(schema.oauthConsent.clientId, clientId)));
-	const allowing = rows.filter((row) => strings(row.scopes).includes(scope));
+	const allowing = rows.filter(
+		(row) =>
+			strings(row.scopes).includes(scope) &&
+			(referenceId === undefined || row.referenceId === referenceId),
+	);
 	allowing.sort((a, b) => b.updatedAt.getTime() - a.updatedAt.getTime());
 	return allowing[0]?.id ?? null;
 }

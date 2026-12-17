@@ -1,6 +1,7 @@
 import {
 	type Activity,
 	type Comment,
+	type CommentRouting,
 	type Cycle,
 	compareStatuses,
 	type Issue,
@@ -41,6 +42,8 @@ import {
 } from "./search";
 import {
 	type Db,
+	isOutboundExcluded,
+	outboundExcludedIds,
 	toActivity,
 	toComment,
 	toCycle,
@@ -162,8 +165,9 @@ export function findIssuePage(db: Db, query: IssueQuery): IssuePage {
 	const limit = Math.min(Math.max(Math.trunc(query.limit), 1), MAX_QUERY_LIMIT);
 	const offset = Math.max(Math.trunc(query.offset ?? 0), 0);
 	const rows = findIssueRows(db, query, limit + 1, offset);
+	const excluded = outboundExcludedIds(db);
 	return {
-		issues: rows.slice(0, limit).map(toIssue),
+		issues: rows.slice(0, limit).map((row) => toIssue(row, excluded.has(row.id))),
 		nextOffset: rows.length > limit ? offset + limit : null,
 	};
 }
@@ -267,7 +271,7 @@ function findIssueRows(
 
 export function findIssueById(db: Db, id: string): Issue | undefined {
 	const row = findIssueRowById(db, id);
-	return row && toIssue(row);
+	return row && toIssue(row, isOutboundExcluded(db, row.id));
 }
 
 export function findIssueRowById(db: Db, id: string): schema.IssueRow | undefined {
@@ -281,7 +285,7 @@ export function findIssueRowById(db: Db, id: string): schema.IssueRow | undefine
 /** A live issue by its human-readable key, such as `ENG` and 42 for `ENG-42`. */
 export function findIssueByKey(db: Db, teamKey: string, number: number): Issue | undefined {
 	const row = findIssueRowByKey(db, teamKey, number);
-	return row && toIssue(row);
+	return row && toIssue(row, isOutboundExcluded(db, row.id));
 }
 
 export function findIssueRowByKey(
@@ -324,7 +328,7 @@ export function findInsightSource(
 		.from(schema.issues)
 		.where(and(inScope, isNull(schema.issues.deletedAt)))
 		.all()
-		.map(toIssue);
+		.map((row) => toIssue(row, isOutboundExcluded(db, row.id)));
 	const activities = db
 		.select({ activity: schema.activities })
 		.from(schema.activities)
@@ -342,7 +346,7 @@ export function findInsightSource(
 }
 
 /** A live issue's comments, oldest first. Empty for a deleted or unknown issue. */
-export function findComments(db: Db, issueId: string): Comment[] {
+export function findComments(db: Db, issueId: string): (Comment & { routing?: CommentRouting })[] {
 	if (!findIssueById(db, issueId)) return [];
 	return db
 		.select()
@@ -350,7 +354,7 @@ export function findComments(db: Db, issueId: string): Comment[] {
 		.where(and(eq(schema.comments.issueId, issueId), isNull(schema.comments.deletedAt)))
 		.orderBy(asc(schema.comments.createdAt), asc(schema.comments.id))
 		.all()
-		.map(toComment);
+		.map((row) => ({ ...toComment(row), ...(row.routing && { routing: row.routing }) }));
 }
 
 /** A live project's updates, the latest first. */

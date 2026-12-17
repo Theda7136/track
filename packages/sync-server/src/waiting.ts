@@ -1,0 +1,97 @@
+import type { CommentRouting } from "@gateweave/track-protocol";
+import { and, asc, eq, isNotNull, isNull, sql } from "drizzle-orm";
+import { commentBodyHash } from "./comment-hash";
+import { comments, issues, teams } from "./db/schema";
+import { activeMember, type Db } from "./state";
+
+// A deleted answer or replacement still resolves its target. The workspace owns
+// the whole table, so references can cross issues but never workspace boundaries.
+const unresolved = sql`${comments.id} NOT IN (
+ SELECT json_extract(routing, '$.ack_of') FROM comments WHERE routing IS NOT NULL AND json_extract(routing, '$.ack_of') IS NOT NULL
+ UNION ALL
+ SELECT json_extract(routing, '$.supersedes') FROM comments WHERE routing IS NOT NULL AND json_extract(routing, '$.supersedes') IS NOT NULL
+)`;
+
+export function isOpenRequest(db: Db, id: string) {
+	return !!db
+		.select({ id: comments.id })
+		.from(comments)
+		.where(and(eq(comments.id, id), unresolved))
+		.get();
+}
+
+export interface WaitingPage {
+	items: Array<{
+		key: string;
+		commentId: string;
+		authorId: string;
+		type: CommentRouting["type"];
+		due_at: string | null;
+		body_hash: string;
+	}>;
+	nextCursor: string | null;
+}
+
+/** Membership is checked at the gateway. Resolve the whole workspace before limiting.
+ * Only materialize the bodies on this page and never include them in the result. */
+export async function waitingPage(
+	db: Db,
+	recipient: string,
+	limit: number,
+	after?: string,
+): Promise<WaitingPage | null> {
+	if (!activeMember(db, recipient)) return null;
+	const due = sql<string>`coalesce(json_extract(${comments.routing}, '$.due_at'), 'Z')`;
+	const visible = and(
+		isNotNull(comments.routing),
+		isNull(comments.deletedAt),
+		isNull(issues.deletedAt),
+		sql`json_extract(${comments.routing}, '$.requires_reply') = 1`,
+		sql`exists (select 1 from json_each(${comments.routing}, '$.waiting_on') as recipient where recipient.value = ${recipient})`,
+		unresolved,
+	);
+	const position =
+		after === undefined
+			? undefined
+			: db
+					.select({ due, at: comments.createdAt })
+					.from(comments)
+					.innerJoin(issues, eq(issues.id, comments.issueId))
+					.where(and(visible, eq(comments.id, after)))
+					.get();
+	if (after !== undefined && !position) return null;
+	const rows = db
+		.select({
+			id: comments.id,
+			authorId: comments.authorId,
+			body: comments.body,
+			routing: comments.routing,
+			team: teams.key,
+			number: issues.number,
+		})
+		.from(comments)
+		.innerJoin(issues, eq(issues.id, comments.issueId))
+		.innerJoin(teams, eq(teams.id, issues.teamId))
+		.where(
+			and(
+				visible,
+				position
+					? sql`(${due},${comments.createdAt},${comments.id}) > (${position.due},${position.at},${after})`
+					: undefined,
+			),
+		)
+		.orderBy(asc(due), asc(comments.createdAt), asc(comments.id))
+		.limit(limit + 1)
+		.all();
+	const items = await Promise.all(
+		rows.slice(0, limit).map(async (row) => ({
+			key: `${row.team}-${row.number}`,
+			commentId: row.id,
+			authorId: row.authorId,
+			type: row.routing?.type ?? ("status" as const),
+			due_at: row.routing?.due_at ?? null,
+			body_hash: await commentBodyHash(row.body),
+		})),
+	);
+	return { items, nextCursor: rows.length > limit ? (items.at(-1)?.commentId ?? null) : null };
+}

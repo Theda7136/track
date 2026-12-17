@@ -5,6 +5,7 @@ import {
 	dayIn,
 	defaultStatuses,
 	displayToStore,
+	effectiveCommentRouting,
 	firstStatus,
 	type Issue,
 	type IssueTemplate,
@@ -50,8 +51,8 @@ export function applyOptimistic(draft: Draft, pending: PendingMutation, userId: 
 				cycles: null,
 				archiveAfterMonths: null,
 				closeAfterMonths: null,
-				intakeFormKey: null,
-				intakeEmailKey: null,
+				intakeForm: false,
+				intakeEmail: false,
 				intakeFollowers: [],
 				createdAt: now,
 				updatedAt: now,
@@ -128,8 +129,7 @@ export function applyOptimistic(draft: Draft, pending: PendingMutation, userId: 
 			const settings = cycles && { weeks: cycles.weeks, timeZone: cycles.timeZone };
 			// As on the server: whoever opens a way in starts following what comes through it.
 			const opened =
-				(intakeForm === true && team.intakeFormKey === null) ||
-				(intakeEmail === true && team.intakeEmailKey === null);
+				(intakeForm === true && !team.intakeForm) || (intakeEmail === true && !team.intakeEmail);
 			draft.put("team", {
 				...team,
 				...patch,
@@ -138,8 +138,8 @@ export function applyOptimistic(draft: Draft, pending: PendingMutation, userId: 
 						intakeFollowers: [...team.intakeFollowers, userId],
 					}),
 				...(cycles === undefined ? {} : { cycles: settings }),
-				...(intakeForm === false && { intakeFormKey: null }),
-				...(intakeEmail === false && { intakeEmailKey: null }),
+				...(intakeForm !== undefined && { intakeForm }),
+				...(intakeEmail !== undefined && { intakeEmail }),
 				updatedAt: now,
 			});
 			return;
@@ -166,6 +166,7 @@ export function applyOptimistic(draft: Draft, pending: PendingMutation, userId: 
 				updatedAt: now,
 				archivedAt: null,
 				intake: args.intake ?? false,
+				outboundExcluded: false,
 			});
 			return;
 		}
@@ -186,6 +187,10 @@ export function applyOptimistic(draft: Draft, pending: PendingMutation, userId: 
 			draft.put("issue", { ...issue, ...patch, updatedAt: now });
 			return;
 		}
+		case "activity.undo":
+		case "activity.undoBatch":
+			// Only the server can verify the original value and exact field stamp.
+			return;
 		case "issue.archive": {
 			const { id, archived } = mutation.args;
 			const issue = draft.get("issue", id);
@@ -196,6 +201,14 @@ export function applyOptimistic(draft: Draft, pending: PendingMutation, userId: 
 			archive(draft, issue, now);
 			return;
 		}
+		case "issue.approve":
+		case "issue.revokeApproval":
+		case "holds.initialize":
+		case "holds.set":
+		case "holds.clear":
+			// Approvals and holds live inside the workspace object only: nothing of them replicates,
+			// so there is nothing to predict. The server's acceptance or rejection stands alone.
+			return;
 		case "issue.accept": {
 			const { id, status } = mutation.args;
 			const issue = wholeIssue(draft, id);
@@ -391,6 +404,8 @@ export function applyOptimistic(draft: Draft, pending: PendingMutation, userId: 
 		}
 		case "comment.create": {
 			const { id, issueId, body } = mutation.args;
+			// Routing is server-only. Wait for validation of recipients and workspace links.
+			if (effectiveCommentRouting(mutation.args.routing)) return;
 			// A comment on an archived issue never reaches the replica.
 			if (draft.get("comment", id) || !wholeIssue(draft, issueId)) return;
 			const createdAt = Math.min(mutation.args.createdAt ?? now, now);

@@ -4,6 +4,7 @@ import { eq } from "drizzle-orm";
 import { generateKeyBetween } from "fractional-indexing";
 import { z } from "zod";
 import { legalEntries } from "#/lib/legal";
+import turnstileTestKeys from "#/lib/turnstile-test-keys.json";
 import { legalLinks } from "#/server/legal";
 import { db } from "./auth";
 import { readText } from "./body";
@@ -28,6 +29,44 @@ const submission = z.object({
 
 export function isIntakeFormRequest(url: URL): boolean {
 	return url.pathname.startsWith("/request/");
+}
+
+const TEST_KEYS = new Set<string>(
+	Object.values(turnstileTestKeys).flatMap(({ siteKey, secretKey }) => [siteKey, secretKey]),
+);
+
+/**
+ * Whether the deployment may use Cloudflare's published test keys. Only a mode that is
+ * explicitly local or staging may: the mode is unset in a mistaken or partial deploy, and
+ * whatever it holds then is not a reason to weaken the check, so anything but the two explicit
+ * values — including an unset or unknown one — is production.
+ */
+function turnstileTestMode(values: { GATEWEAVE_ENVIRONMENT?: string }): boolean {
+	return Boolean(
+		import.meta.env.DEV ||
+			values.GATEWEAVE_ENVIRONMENT === "local" ||
+			values.GATEWEAVE_ENVIRONMENT === "staging",
+	);
+}
+
+/**
+ * Throws before a production-mode deployment answers on a published test key. Cloudflare
+ * secrets are write-only, so a deploy cannot inspect an existing value; this runtime refusal is
+ * the check that remains, and the deployment's smoke test sees the Worker fail rather than
+ * serve bots a pass. A deployment whose mode is unset or unknown is production here, so a
+ * missing variable cannot slip a test key through.
+ */
+export function refuseProductionTurnstileTestKeys(env: {
+	GATEWEAVE_ENVIRONMENT?: string;
+	TURNSTILE_SITE_KEY?: string;
+	TURNSTILE_SECRET_KEY?: string;
+}): void {
+	if (turnstileTestMode(env)) return;
+	const testSiteKey = env.TURNSTILE_SITE_KEY && TEST_KEYS.has(env.TURNSTILE_SITE_KEY);
+	const testSecretKey = env.TURNSTILE_SECRET_KEY && TEST_KEYS.has(env.TURNSTILE_SECRET_KEY);
+	if (testSiteKey || testSecretKey) {
+		throw new Error("Turnstile test keys cannot run in production");
+	}
 }
 
 /** Whether forms take requests here: Turnstile is set up, and this is not the public demo. */
@@ -137,7 +176,12 @@ export async function verifyTurnstile(
 		});
 		if (!response.ok) return false;
 		const outcome = (await response.json()) as { success?: unknown; hostname?: unknown };
-		return outcome.success === true && outcome.hostname === hostname;
+		// Cloudflare's always-pass test token names example.com, whatever page served it. Real
+		// widgets keep their host checked. Only an explicit test environment skips that check for
+		// the exact published test secret; a production copy with the same secret keeps rejecting it.
+		const alwaysPassTestKey =
+			turnstileTestMode(env) && secret === turnstileTestKeys.alwaysPass.secretKey;
+		return outcome.success === true && (alwaysPassTestKey || outcome.hostname === hostname);
 	} catch (error) {
 		console.error("intake form: Turnstile could not be reached", error);
 		return false;

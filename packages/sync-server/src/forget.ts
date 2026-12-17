@@ -8,13 +8,14 @@ import { indexComment, indexIssue, optimizeSearch } from "./search";
 import {
 	type Db,
 	isForgotten,
+	isOutboundExcluded,
 	toComment,
 	toInboxItem,
-	toIssue,
 	toMember,
 	toProject,
 	toProjectUpdate,
 	toProposal,
+	toReplicaIssue,
 	toTemplate,
 } from "./state";
 
@@ -89,7 +90,10 @@ function renameInRows(db: Db, changes: ChangeSet, person: Person): void {
 			.set({ description, version })
 			.where(eq(schema.issues.id, issue.id))
 			.run();
-		changes.put("issue", toIssue({ ...issue, description, version }));
+		changes.put(
+			"issue",
+			toReplicaIssue({ ...issue, description, version }, isOutboundExcluded(db, issue.id)),
+		);
 		indexIssue(db, issue.id);
 		searchChanged = true;
 	}
