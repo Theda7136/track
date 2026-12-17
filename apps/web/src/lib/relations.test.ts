@@ -1,8 +1,4 @@
-import {
-	defaultStatuses,
-	type Issue,
-	type IssueRelation,
-} from "@gateweave/track-protocol";
+import { defaultStatuses, type Issue, type IssueRelation } from "@gateweave/track-protocol";
 import { describe, expect, it } from "vitest";
 import { blockedIssueIds, groupRelations } from "./relations";
 
