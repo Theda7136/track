@@ -9,6 +9,7 @@ import {
 	type AuditAction,
 	type AuditDetail,
 	type AuditTargetType,
+	type CommentRouting,
 	type CycleSettings,
 	ENTITY_NAMES,
 	type InboxEvent,
@@ -232,13 +233,19 @@ export const comments = sqliteTable(
 			.references(() => issues.id),
 		authorId: text("author_id").notNull(),
 		body: text("body").notNull(),
+		/** Immutable delivery metadata. Old comments and ordinary chat have none. */
+		routing: text("routing", { mode: "json" }).$type<CommentRouting>(),
 		// The body hash at creation. Subsequent edits do not change it.
 		idempotencyFingerprint: text("idempotency_fingerprint"),
 		createdAt: integer("created_at").notNull(),
 		updatedAt: integer("updated_at").notNull(),
 		deletedAt: integer("deleted_at"),
 	},
-	(table) => [index("comments_issue_idx").on(table.issueId)],
+	(table) => [
+		index("comments_issue_idx").on(table.issueId),
+		// Keep ordinary comment history out of waiting and resolution scans.
+		index("comments_routed_idx").on(table.id).where(sql`${table.routing} IS NOT NULL`),
+	],
 );
 
 export type ActivityUndo =

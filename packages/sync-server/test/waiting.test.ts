@@ -1,0 +1,194 @@
+import { commentRouting, type MutationInput } from "@gateweave/track-protocol";
+import { describe, expect, it } from "vitest";
+import type { MemberProfile } from "../src";
+import { freshWorkspace } from "./client";
+
+const owner: MemberProfile = {
+	id: "owner",
+	role: "owner",
+	name: "Owner",
+	email: "owner@example.com",
+	image: null,
+};
+const alice: MemberProfile = {
+	...owner,
+	id: "alice",
+	name: "Alice",
+	email: "alice@example.com",
+	role: "member",
+};
+const bob: MemberProfile = {
+	...owner,
+	id: "bob",
+	name: "Bob",
+	email: "bob@example.com",
+	role: "member",
+};
+async function setup() {
+	const w = freshWorkspace();
+	for (const user of [owner, alice, bob]) await w.syncMember(user);
+	let i = 0;
+	const send = async (user: MemberProfile, m: MutationInput) => {
+		const result = await w.mutate(user, "client-" + user.id, "m-" + ++i, m);
+		if (!result.ok) throw Error(result.message);
+	};
+	await send(owner, { name: "team.create", args: { id: "team", key: "ENG", name: "Engineering" } });
+	for (const id of ["one", "two"])
+		await send(owner, {
+			name: "issue.create",
+			args: { id, teamId: "team", title: id, sortOrder: "a0" },
+		});
+	return { w, send };
+}
+type Routing = NonNullable<Extract<MutationInput, { name: "comment.create" }>["args"]["routing"]>;
+const request: Routing = { type: "question", waiting_on: [alice.id, bob.id] };
+const add = (
+	id: string,
+	routing: Routing,
+	issueId = "one",
+	body = "Who owns this?",
+): MutationInput => ({ name: "comment.create", args: { id, issueId, body, routing } });
+describe("waiting for an answer", () => {
+	it("validates request recipients and normalizes dates and defaults", () => {
+		expect(commentRouting.safeParse({ type: "review-request" }).success).toBe(false);
+		expect(commentRouting.safeParse({ type: "question", waiting_on: [] }).success).toBe(false);
+		expect(commentRouting.safeParse({ requires_reply: true }).success).toBe(false);
+		expect(commentRouting.safeParse({ due_at: "yesterday" }).success).toBe(false);
+		expect(commentRouting.safeParse({ body_hash: "forged" }).success).toBe(false);
+		expect(
+			commentRouting.parse({ waiting_on: ["b", "a", "b"], due_at: "2026-12-17T15:00:00+02:00" }),
+		).toEqual({
+			type: "status",
+			waiting_on: ["a", "b"],
+			requires_reply: true,
+			due_at: "2026-12-17T13:00:00.000Z",
+		});
+	});
+
+	it("stores no routing for explicit defaults but retains deadline-only routing", async () => {
+		const { w, send } = await setup();
+		await send(owner, add("empty", { waiting_on: [] }));
+		await send(owner, add("status", { type: "status", requires_reply: false }));
+		const due_at = "2026-12-17T13:00:00.000Z";
+		await send(owner, add("deadline", { due_at }));
+		const rows = await w.comments("one");
+		expect(rows).toHaveLength(3);
+		for (const row of rows) {
+			if (row.id === "deadline") expect(row.routing).toMatchObject({ due_at });
+			else expect(row).not.toHaveProperty("routing");
+		}
+	});
+
+	it("closes every recipient across issues, even after edits and answer deletion", async () => {
+		const { w, send } = await setup();
+		await send(owner, add("q", request));
+		await send(alice, add("delivery", { type: "ack" }));
+		for (const user of [alice, bob])
+			expect((await w.waiting(user.id))?.items).toEqual([
+				{
+					commentId: "q",
+					authorId: owner.id,
+					key: "ENG-1",
+					type: "question",
+					due_at: null,
+					body_hash: "58cece1b9781cdedf25b79aa190745b19cc03aae5c1f9609d68bf0e74a358c25",
+				},
+			]);
+		expect((await w.waiting(owner.id))?.items).toEqual([]);
+		const before = await w.changes();
+		await send(alice, add("answer", { type: "ack", ack_of: "q" }, "two"));
+		await send(owner, {
+			name: "comment.update",
+			args: { id: "q", body: "G\u00fcncel \ud83d\udc3e\n\u0130kinci sat\u0131r" },
+		});
+		const page = await w.changes(before.cursor);
+		expect(page.changes).toContainEqual(
+			expect.objectContaining({ key: "ENG-2", routing: expect.objectContaining({ ack_of: "q" }) }),
+		);
+		expect(page.changes).toContainEqual(
+			expect.objectContaining({
+				commentId: "q",
+				edited: true,
+				bodyHash: "e7bbed0d35e37806c813a05bcb195de08f93b338e5211575f8648cb64ff7651b",
+			}),
+		);
+		await send(alice, { name: "comment.delete", args: { id: "answer" } });
+		for (const user of [alice, bob]) expect((await w.waiting(user.id))?.items).toEqual([]);
+	});
+
+	it("filters before slicing and keeps only the last replacement with due dates first", async () => {
+		const { w, send } = await setup();
+		await send(owner, add("a", request));
+		await send(owner, add("b", { ...request, supersedes: "a" }));
+		await send(owner, add("c", { ...request, waiting_on: [alice.id], supersedes: "b" }));
+		await send(owner, add("late", { ...request, due_at: "2027-01-03T00:00:00Z" }));
+		await send(owner, add("early", { ...request, due_at: "2027-01-02T00:00:00Z" }));
+		await send(owner, add("silent", { ...request, requires_reply: false }));
+		expect((await w.waiting(bob.id))?.items.map((r) => r.commentId)).toEqual(["early", "late"]);
+		const page = await w.waiting(alice.id, 2);
+		expect(page?.items.map((r) => r.commentId)).toEqual(["early", "late"]);
+		expect(page?.nextCursor).toBe("late");
+		expect((await w.waiting(alice.id, 2, "late"))?.items.map((r) => r.commentId)).toEqual(["c"]);
+		expect(await w.waiting(bob.id, 1, "c")).toBeNull();
+		const beforeDelete = await w.changes();
+		await send(owner, { name: "comment.delete", args: { id: "late" } });
+		expect((await w.changes(beforeDelete.cursor)).changes).toContainEqual(
+			expect.objectContaining({ kind: "refresh", commentId: "late" }),
+		);
+		expect(await w.waiting(alice.id, 1, "late")).toBeNull();
+		await send(owner, { name: "comment.delete", args: { id: "c" } });
+		expect((await w.waiting(alice.id))?.items.map((r) => r.commentId)).toEqual(["early"]);
+	});
+
+	it("flags unauthorized answers and rejects invalid links and replacements", async () => {
+		const { w, send } = await setup();
+		await expect(send(owner, add("invalid", { waiting_on: ["missing"] }))).rejects.toThrow(
+			"recipient",
+		);
+		await expect(send(owner, add("other", { ack_of: "foreign" }))).rejects.toThrow("open request");
+		await send(owner, add("q", request));
+		const start = await w.changes();
+		await send(owner, add("own", { ack_of: "q" }));
+		const attempted = (await w.changes(start.cursor)).changes.find(
+			(r) => r.kind === "comment" && r.commentId === "own",
+		);
+		expect(attempted).toMatchObject({ routing: { rejected_ack_of: "q" } });
+		expect(attempted).not.toHaveProperty("routing.ack_of");
+		expect((await w.waiting(alice.id))?.items.map((r) => r.commentId)).toEqual(["q"]);
+		await expect(send(alice, add("replace", { supersedes: "q" }))).rejects.toThrow("author");
+		await send(bob, add("ok", { ack_of: "q" }));
+		await expect(send(alice, add("again", { ack_of: "q" }))).rejects.toThrow("open request");
+		expect(await w.waiting("absent")).toBeNull();
+	});
+
+	it("gives explicit fields precedence over a contradictory header", async () => {
+		const { w, send } = await setup();
+		const start = await w.changes();
+		await send(
+			owner,
+			add(
+				"conflict",
+				{ type: "question", waiting_on: ["bob"] },
+				"one",
+				"[Owner -> Alice] status reply: no",
+			),
+		);
+		await send(
+			owner,
+			add(
+				"match",
+				{ type: "question", waiting_on: ["alice"] },
+				"one",
+				"[Owner -> Alice] question reply: yes",
+			),
+		);
+		const page = await w.changes(start.cursor);
+		expect(page.changes).toContainEqual(
+			expect.objectContaining({ commentId: "conflict", headerConflict: true }),
+		);
+		expect(page.changes).toContainEqual(
+			expect.objectContaining({ commentId: "match", headerConflict: false }),
+		);
+		expect((await w.waiting(alice.id))?.items.map((r) => r.commentId)).toEqual(["match"]);
+	});
+});

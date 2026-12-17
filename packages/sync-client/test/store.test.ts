@@ -753,6 +753,38 @@ describe("Replica", () => {
 		expect(r.getState().activeIssues.get("i1")?.labelIds).toEqual([]);
 	});
 
+	it("predicts ordinary comments with explicit routing defaults", () => {
+		const r = replica();
+		r.addPending(
+			pending("plain", {
+				name: "comment.create",
+				args: {
+					id: "plain",
+					issueId: "i1",
+					body: "Hi",
+					routing: { type: "status", waiting_on: [], requires_reply: false },
+				},
+			}),
+		);
+		expect(r.getState().comments.get("plain")?.body).toBe("Hi");
+	});
+
+	it("waits for the server to validate typed requests", () => {
+		const r = replica();
+		r.addPending(
+			pending("typed", {
+				name: "comment.create",
+				args: {
+					id: "typed",
+					issueId: "i1",
+					body: "Question",
+					routing: { type: "question", waiting_on: ["alice"], requires_reply: true },
+				},
+			}),
+		);
+		expect(r.getState().comments.has("typed")).toBe(false);
+	});
+
 	it("predicts comments, and replays them safely over the server's result", () => {
 		const r = replica();
 		r.addPending(
